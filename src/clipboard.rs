@@ -136,21 +136,26 @@ fn read_clipboard_message(
 }
 
 #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
-pub fn is_file_url_set_by_rustdesk(url: &Vec<String>) -> bool {
-    if url.len() != 1 {
-        return false;
-    }
-    url.iter()
-        .next()
-        .map(|s| {
-            for prefix in &["file:///tmp/.rustdesk_", "//tmp/.rustdesk_"] {
-                if s.starts_with(prefix) {
-                    return s[prefix.len()..].parse::<uuid::Uuid>().is_ok();
-                }
-            }
-            false
-        })
-        .unwrap_or(false)
+fn is_rustdesk_file_placeholder(value: &str) -> bool {
+    use clipboard::platform::unix::macos::pasteboard_context::TEMP_FILE_PREFIX;
+    use std::path::Path;
+
+    let path = if value.starts_with('/') {
+        Path::new(value).to_owned()
+    } else {
+        let Some(path) = url::Url::parse(value)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+        else {
+            return false;
+        };
+        path
+    };
+    // Finder copies the placeholder to the paste destination and can drop the owner marker.
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(TEMP_FILE_PREFIX))
+        .map_or(false, |id| uuid::Uuid::parse_str(id).is_ok())
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
@@ -474,7 +479,14 @@ impl ClipboardContext {
             force,
         )?;
         Ok(data.into_iter().find_map(|c| match c {
-            ClipboardData::FileUrl(urls) => Some(urls),
+            ClipboardData::FileUrl(urls) => {
+                #[cfg(target_os = "macos")]
+                let urls = urls
+                    .into_iter()
+                    .filter(|url| !is_rustdesk_file_placeholder(url))
+                    .collect();
+                Some(urls)
+            }
             _ => None,
         }))
     }
@@ -510,7 +522,7 @@ impl ClipboardContext {
     ) -> Vec<String> {
         for item in data.into_iter() {
             if let ClipboardData::FileUrl(urls) = item {
-                if is_file_url_set_by_rustdesk(&urls) {
+                if !urls.is_empty() && urls.iter().all(|url| is_rustdesk_file_placeholder(url)) {
                     return urls;
                 }
             }
@@ -584,6 +596,28 @@ impl ClipboardContext {
                     .ok();
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "unix-file-copy-paste", target_os = "macos"))]
+mod macos_file_clipboard_tests {
+    use super::is_rustdesk_file_placeholder;
+
+    #[test]
+    fn rejects_recirculated_file_placeholders_alongside_real_files() {
+        let urls = [
+            "file:////tmp/.rustdesk_c4babb6d-b1a3-4ea1-955f-0e21f0b33ba3",
+            "file:///private/tmp/.rustdesk_c4babb6d-b1a3-4ea1-955f-0e21f0b33ba3",
+            "file:///Users/example/Work%20Files/.rustdesk_c4babb6d-b1a3-4ea1-955f-0e21f0b33ba3",
+            "//Users/example/.rustdesk_c4babb6d-b1a3-4ea1-955f-0e21f0b33ba3",
+            "file:///Users/example/report.txt",
+            "file:///Users/example/.rustdesk_notes",
+        ];
+        let files: Vec<_> = urls
+            .into_iter()
+            .filter(|url| !is_rustdesk_file_placeholder(url))
+            .collect();
+        assert_eq!(files, &urls[4..]);
     }
 }
 
