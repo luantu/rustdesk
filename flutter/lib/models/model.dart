@@ -3224,9 +3224,12 @@ class CursorModel with ChangeNotifier {
     _id = id;
   }
 
+  bool get usesMacCursorHandoff =>
+      isMacOS && parent.target?.ffiModel.pi.platform == kPeerPlatformMacOS;
+
   bool get isPeerControlProtected =>
       DateTime.now().difference(_lastPeerMouse).inMilliseconds <
-      kMouseControlTimeoutMSec;
+      (usesMacCursorHandoff ? 80 : kMouseControlTimeoutMSec);
 
   bool isConnIn2Secs() {
     if (_firstUpdateMouseTime == null) {

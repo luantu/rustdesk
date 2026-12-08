@@ -983,6 +983,7 @@ class _RemotePageState extends State<RemotePage>
                         cursorOverImage: _cursorOverImage,
                         keyboardEnabled: _keyboardEnabled,
                         remoteCursorMoved: _remoteCursorMoved,
+                        showRemoteCursor: _showRemoteCursor,
                         listenerBuilder: (child) =>
                             _buildRawTouchAndPointerRegion(
                                 child, enterView, leaveView),
@@ -1088,6 +1089,7 @@ class ImagePaint extends StatefulWidget {
   final RxBool cursorOverImage;
   final RxBool keyboardEnabled;
   final RxBool remoteCursorMoved;
+  final RxBool showRemoteCursor;
   final Widget Function(Widget)? listenerBuilder;
 
   ImagePaint(
@@ -1098,6 +1100,7 @@ class ImagePaint extends StatefulWidget {
       required this.cursorOverImage,
       required this.keyboardEnabled,
       required this.remoteCursorMoved,
+      required this.showRemoteCursor,
       this.listenerBuilder})
       : super(key: key);
 
@@ -1145,7 +1148,9 @@ class _ImagePaintState extends State<ImagePaint> {
                           ? SystemMouseCursors.none
                           : keyboardEnabled.isTrue
                               ? (() {
-                                  if (remoteCursorMoved.isTrue) {
+                                  if (remoteCursorMoved.isTrue &&
+                                      (!isMacOS ||
+                                          widget.showRemoteCursor.isTrue)) {
                                     _lastRemoteCursorMoved = true;
                                     return SystemMouseCursors.none;
                                   } else {
@@ -1463,8 +1468,27 @@ class CursorPaint extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (isMacOS) {
+      final cursor = Provider.of<CursorModel>(context, listen: false);
+      final canvas = Provider.of<CanvasModel>(context, listen: false);
+      return Positioned.fill(
+        child: IgnorePointer(
+          child: RepaintBoundary(
+            child: Obx(() => CustomPaint(
+                  painter: _MacRemoteCursorPainter(
+                      cursor, canvas, zoomCursor.value),
+                )),
+          ),
+        ),
+      );
+    }
     final m = Provider.of<CursorModel>(context);
     final c = Provider.of<CanvasModel>(context);
+    return CustomPaint(painter: _cursorPainter(m, c, zoomCursor.value));
+  }
+
+  static ImagePainter? _cursorPainter(
+      CursorModel m, CanvasModel c, bool zoomCursor) {
     double hotx = m.hotx;
     double hoty = m.hoty;
     if (m.image == null) {
@@ -1482,7 +1506,7 @@ class CursorPaint extends StatelessWidget {
       if (rect == null) {
         // unreachable!
         debugPrint('unreachable! The displays rect is null.');
-        return Container();
+        return null;
       }
       if (cx < 0) {
         final imageWidth = rect.width * c.scale;
@@ -1498,19 +1522,37 @@ class CursorPaint extends StatelessWidget {
     double y = (m.y - hoty) * c.scale + cy;
     double scale = 1.0;
     final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
-    if (zoomCursor.value || isViewOriginal) {
+    if (zoomCursor || isViewOriginal) {
       x = m.x - hotx + cx / c.scale;
       y = m.y - hoty + cy / c.scale;
       scale = c.scale;
     }
 
-    return CustomPaint(
-      painter: ImagePainter(
-        image: m.image ?? preDefaultCursor.image,
-        x: x,
-        y: y,
-        scale: scale,
-      ),
+    return ImagePainter(
+      image: m.image ?? preDefaultCursor.image,
+      x: x,
+      y: y,
+      scale: scale,
     );
   }
+}
+
+class _MacRemoteCursorPainter extends CustomPainter {
+  _MacRemoteCursorPainter(this.cursor, this.canvas, this.zoomCursor)
+      : super(repaint: Listenable.merge([cursor, canvas]));
+
+  final CursorModel cursor;
+  final CanvasModel canvas;
+  final bool zoomCursor;
+
+  @override
+  void paint(Canvas context, Size size) {
+    CursorPaint._cursorPainter(cursor, canvas, zoomCursor)?.paint(context, size);
+  }
+
+  @override
+  bool shouldRepaint(covariant _MacRemoteCursorPainter oldDelegate) =>
+      cursor != oldDelegate.cursor ||
+      canvas != oldDelegate.canvas ||
+      zoomCursor != oldDelegate.zoomCursor;
 }

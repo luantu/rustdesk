@@ -2118,7 +2118,8 @@ class InputModel {
 
     if (!cursorModel.gotMouseControl) {
       bool selfGetControl =
-          (x - lastMousePos.dx).abs() > kMouseControlDistance ||
+          cursorModel.usesMacCursorHandoff ||
+              (x - lastMousePos.dx).abs() > kMouseControlDistance ||
               (y - lastMousePos.dy).abs() > kMouseControlDistance;
       if (selfGetControl) {
         cursorModel.gotMouseControl = true;

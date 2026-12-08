@@ -329,13 +329,15 @@ impl MouseCursorService {
 
 pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
     let svc = MouseCursorService::new(NAME_CURSOR.to_owned(), true);
-    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(&svc.clone(), 33, run_cursor);
+    let interval = if cfg!(target_os = "macos") { 16 } else { 33 };
+    ServiceTmpl::<MouseCursorSub>::repeat::<StateCursor, _, _>(&svc.clone(), interval, run_cursor);
     svc.sp
 }
 
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
-    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
+    let interval = if cfg!(target_os = "macos") { 8 } else { 33 };
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), interval, run_pos);
     svc.sp
 }
 
@@ -354,6 +356,11 @@ fn update_last_cursor_pos(x: i32, y: i32) {
 }
 
 fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
+    #[cfg(target_os = "macos")]
+    let Some((x, y)) = crate::get_cursor_pos() else {
+        return Ok(());
+    };
+    #[cfg(not(target_os = "macos"))]
     let (_, (x, y)) = *LATEST_SYS_CURSOR_POS.lock().unwrap();
     if x == INVALID_CURSOR_POS || y == INVALID_CURSOR_POS {
         return Ok(());

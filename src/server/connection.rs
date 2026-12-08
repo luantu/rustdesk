@@ -275,6 +275,8 @@ pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    #[cfg(target_os = "macos")]
+    tx_cursor: Option<hbb_common::tokio::sync::watch::Sender<Arc<Message>>>,
 }
 
 struct InputMouse {
@@ -513,7 +515,13 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            #[cfg(target_os = "macos")]
+            tx_cursor: None,
+        }
     }
 }
 
@@ -525,6 +533,13 @@ impl Subscriber for ConnInner {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
+        #[cfg(target_os = "macos")]
+        if matches!(&msg.union, Some(message::Union::CursorPosition(_))) {
+            if let Some(tx) = &self.tx_cursor {
+                tx.send_replace(msg);
+                return;
+            }
+        }
         // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
         let tx_by_video = match &msg.union {
             Some(message::Union::VideoFrame(_)) => true,
@@ -620,6 +635,9 @@ impl Connection<'_> {
         let (tx_to_cm, rx_to_cm) = mpsc::unbounded_channel::<ipc::Data>();
         let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
+        #[cfg(target_os = "macos")]
+        let (tx_cursor, mut rx_cursor) =
+            hbb_common::tokio::sync::watch::channel(Arc::new(Message::new()));
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
@@ -635,6 +653,8 @@ impl Connection<'_> {
                 id,
                 tx: Some(tx),
                 tx_video: Some(tx_video),
+                #[cfg(target_os = "macos")]
+                tx_cursor: Some(tx_cursor),
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -1301,6 +1321,23 @@ impl Connection<'_> {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
+                },
+                Some(cursor) = async {
+                    #[cfg(target_os = "macos")]
+                    {
+                        rx_cursor.changed().await.ok()?;
+                        Some(rx_cursor.borrow_and_update().clone())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    std::future::pending::<Option<Arc<Message>>>().await
+                }, if can_send_video => {
+                    #[cfg(target_os = "macos")]
+                    if let Err(error) = conn.send_current_cursor(&cursor).await {
+                        conn.on_close(&error.to_string(), false).await;
+                        break;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = cursor;
                 },
                 Some((instant, value)) = rx.recv(), if can_send_video => {
                     let latency = instant.elapsed().as_millis() as i64;
@@ -6315,6 +6352,21 @@ impl Connection<'_> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn send_current_cursor(&mut self, cursor: &Message) -> ResultType<()> {
+        let Some(message::Union::CursorPosition(pos)) = &cursor.union else {
+            return Ok(());
+        };
+        if self.follow_remote_cursor {
+            self.handle_cursor_switch_display(pos.clone()).await;
+        }
+        if let Some(scaled) = self.retina.on_cursor_pos(pos, self.display_idx) {
+            self.stream.send(&scaled).await
+        } else {
+            self.stream.send(cursor).await
+        }
+    }
+
     #[inline]
     fn session_key(&self) -> SessionKey {
         SessionKey {
@@ -7741,6 +7793,30 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_slow_consumer_only_gets_the_latest_cursor_position() {
+        let (normal, mut normal_rx) = mpsc::unbounded_channel();
+        let (cursor, mut cursor_rx) =
+            hbb_common::tokio::sync::watch::channel(Arc::new(Message::new()));
+        let mut subscriber = ConnInner::new(1, Some(normal), None);
+        subscriber.tx_cursor = Some(cursor);
+
+        for x in 1..=3 {
+            let mut msg = Message::new();
+            msg.set_cursor_position(CursorPosition {
+                x,
+                ..Default::default()
+            });
+            subscriber.send(Arc::new(msg));
+        }
+        subscriber.send(Arc::new(Message::new()));
+
+        assert_eq!(cursor_rx.borrow_and_update().cursor_position().x, 3);
+        assert_eq!(normal_rx.try_recv().unwrap().1.union, None);
+        assert!(normal_rx.try_recv().is_err());
+    }
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.

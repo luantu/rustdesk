@@ -4035,6 +4035,8 @@ fn start_video_thread<F, T>(
         let mut skip_beginning = 0;
         #[cfg(target_os = "macos")]
         let mut mac_video_pending = false;
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        let mut last_mac_presentation: Option<Instant> = None;
         loop {
             #[cfg(target_os = "macos")]
             let received = if mac_video_pending {
@@ -4122,7 +4124,17 @@ fn start_video_thread<F, T>(
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
                             #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                            let mut skipped_presentation = false;
+                            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
                             let mut present_nv12 = |frame: scrap::hwcodec::MacNv12Frame<'_>| {
+                                if mac_video_pending
+                                    && last_mac_presentation.is_some_and(|last| {
+                                        last.elapsed() < Duration::from_millis(16)
+                                    })
+                                {
+                                    skipped_presentation = true;
+                                    return true;
+                                }
                                 session.ui_handler.present_mac_nv12(display, frame)
                             };
                             #[cfg(all(target_os = "macos", feature = "hwcodec"))]
@@ -4141,12 +4153,22 @@ fn start_video_thread<F, T>(
                                 present_nv12,
                             ) {
                                 Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
+                                    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                                    let render = !skipped_presentation;
+                                    #[cfg(not(all(target_os = "macos", feature = "hwcodec")))]
+                                    let render = true;
+                                    if render {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+                                        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                                        {
+                                            last_mac_presentation = Some(Instant::now());
+                                        }
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {

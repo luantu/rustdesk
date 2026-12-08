@@ -9,6 +9,7 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
     private static let poolLimits = [kCVPixelBufferPoolAllocationThresholdKey as String: 4]
 
     private weak var registry: FlutterTextureRegistry?
+    private let submissionLock = NSLock()
     private let lock = NSLock()
     private var textureID: Int64 = 0
     private var active = true
@@ -102,11 +103,13 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
     }
 
     private func close() {
+        submissionLock.lock()
         lock.lock()
         active = false
         latest = nil
-        pool = nil
         lock.unlock()
+        pool = nil
+        submissionLock.unlock()
         registry?.unregisterTexture(textureID)
     }
 
@@ -150,9 +153,12 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
     private func submit(
         width: Int, height: Int, format: OSType, fill: (CVPixelBuffer) -> Bool
     ) -> Bool {
+        submissionLock.lock()
+        defer { submissionLock.unlock() }
         lock.lock()
-        defer { lock.unlock() }
-        guard active else { return false }
+        let isActive = active
+        lock.unlock()
+        guard isActive else { return false }
         if pool == nil || poolSize != (width, height) || poolFormat != format {
             let attributes: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: format,
@@ -181,6 +187,8 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
         let written = fill(buffer)
         CVPixelBufferUnlockBaseAddress(buffer, [])
         guard written else { return false }
+        lock.lock()
+        defer { lock.unlock() }
         latest = buffer
         if !notificationPending {
             notificationPending = true
