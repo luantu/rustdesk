@@ -52,6 +52,8 @@ class PlatformFFI {
     context.callMethod('setByName', [name, value]);
   }
 
+  static int setMacFavorites(List<String> ids, bool favorite) => -1;
+
   PlatformFFI._() {
     _videoFrameQueue = WebVideoFrameQueue(
       importFrame: _importVideoFrame,

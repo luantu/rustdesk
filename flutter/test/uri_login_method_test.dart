@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -43,4 +45,19 @@ void main() {
           ['--connect', '123456789', '--request-approval']);
     }
   });
+
+  test(
+    'the macOS menu bar preserves the complete remote target',
+    () {
+      const target = '123456789/r@host.example?key=abc+=';
+      final link = Uri(
+        scheme: 'rustdesk',
+        host: 'connect',
+        path: '/',
+        queryParameters: {'target-id': target},
+      );
+      expect(urlLinkToCmdArgs(link), ['--connect', target]);
+    },
+    skip: !Platform.isMacOS,
+  );
 }

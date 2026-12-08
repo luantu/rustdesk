@@ -194,8 +194,16 @@ pub fn use_texture_render() -> bool {
     return false;
 
     #[cfg(target_os = "macos")]
-    return cfg!(feature = "flutter")
-        && LocalConfig::get_option(keys::OPTION_TEXTURE_RENDER) == "Y";
+    {
+        #[cfg(feature = "flutter")]
+        {
+            let option = LocalConfig::get_option(keys::OPTION_TEXTURE_RENDER);
+            return option == "Y"
+                || (option.is_empty() && crate::platform::macos::video_texture::available());
+        }
+        #[cfg(not(feature = "flutter"))]
+        return false;
+    }
 
     #[cfg(target_os = "linux")]
     return cfg!(feature = "flutter")

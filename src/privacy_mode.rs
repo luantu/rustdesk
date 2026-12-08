@@ -63,6 +63,9 @@ pub trait PrivacyMode: Sync + Send {
 
     fn get_impl_key(&self) -> &str;
 
+    #[cfg(target_os = "macos")]
+    fn transfer_owner(&mut self, conn_id: i32);
+
     #[cfg(windows)]
     fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
         bail!(
@@ -376,6 +379,22 @@ fn turn_on_privacy_sync(
 
     // turn on privacy mode
     Some(privacy_mode.turn_on_privacy(conn_id))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn take_over_macos_privacy(conn_id: i32, permitted: bool) -> ResultType<bool> {
+    let mut lock = PRIVACY_MODE.lock().unwrap();
+    let Some(mode) = lock
+        .as_mut()
+        .filter(|mode| mode.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
+    else {
+        return Ok(false);
+    };
+    if !permitted {
+        bail!(OCCUPIED);
+    }
+    mode.transfer_owner(conn_id);
+    Ok(true)
 }
 
 #[cfg(not(target_os = "ios"))]

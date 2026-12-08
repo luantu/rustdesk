@@ -523,6 +523,11 @@ pub enum Data {
     SocksWs(Option<Box<(Option<config::Socks5Server>, String)>>),
     #[cfg(target_os = "macos")]
     HasNoActiveConns(Option<bool>),
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    LocalPrivacyStop,
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    MenuBarFavorite(Vec<String>, bool, Option<i32>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
     ControlPermissionsRemoteModify(Option<bool>),
@@ -2279,6 +2284,13 @@ pub async fn send_url_scheme(url: String) -> ResultType<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "flutter"))]
+pub(crate) fn authorize_menu_bar_favorite(connection: &Connection) -> bool {
+    connection.peer_uid() == Some(unsafe { hbb_common::libc::geteuid() })
+        && ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(connection.peer_pid(), "_url")
+            .is_ok()
+}
+
 // Emit `close` events to ipc.
 pub fn close_all_instances() -> ResultType<bool> {
     match crate::ipc::send_url_scheme(IPC_ACTION_CLOSE.to_owned()) {
@@ -2519,6 +2531,13 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_privacy_stop_is_not_an_ipc_message() {
+        assert!(serde_json::to_string(&Data::LocalPrivacyStop).is_err());
+        assert!(serde_json::from_str::<Data>(r#"{"t":"LocalPrivacyStop"}"#).is_err());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

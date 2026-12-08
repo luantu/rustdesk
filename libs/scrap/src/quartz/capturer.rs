@@ -29,6 +29,10 @@ impl Capturer {
         config: Config,
         handler: F,
     ) -> Result<Capturer, CGError> {
+        let minimum_stride = match format {
+            PixelFormat::Argb8888 | PixelFormat::Argb2101010 => width.saturating_mul(4),
+            _ => width,
+        };
         let stopped = Arc::new(Mutex::new(false));
         let cloned_stopped = stopped.clone();
         let handler: FrameAvailableHandler = ConcreteBlock::new(move |status, _, surface, _| {
@@ -39,7 +43,15 @@ impl Capturer {
                 return;
             }
             if status == FrameComplete {
-                handler(unsafe { Frame::new(surface) });
+                if let Some(frame) = unsafe { Frame::new(surface, minimum_stride, height) } {
+                    handler(frame);
+                } else {
+                    hbb_common::throttled_log!(
+                        std::time::Duration::from_secs(5),
+                        warn,
+                        "Could not read the IOSurface of a macOS display frame"
+                    );
+                }
             }
         })
         .copy();

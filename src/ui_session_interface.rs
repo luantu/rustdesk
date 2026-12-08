@@ -1744,6 +1744,14 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn can_present_mac_nv12(&self) -> bool {
+        false
+    }
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn present_mac_nv12(&self, _display: usize, _frame: scrap::hwcodec::MacNv12Frame<'_>) -> bool {
+        false
+    }
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);

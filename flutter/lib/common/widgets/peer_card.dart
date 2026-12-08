@@ -916,9 +916,12 @@ abstract class BasePeerCard extends StatelessWidget {
               bind.mainLoadRecentPeers();
               break;
             case PeerTabIndex.fav:
-              final favs = (await bind.mainGetFav()).toList();
-              if (favs.remove(id)) {
-                await bind.mainStoreFav(favs: favs);
+              final changed = await updatePeerFavorites([id], false);
+              if (changed == null) {
+                showToast(translate('Failed'));
+                return;
+              }
+              if (changed) {
                 bind.mainLoadFavPeers();
               }
               break;
@@ -990,12 +993,8 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (!favs.contains(id)) {
-            favs.add(id);
-            await bind.mainStoreFav(favs: favs);
-          }
-          showToast(translate('Successful'));
+          final changed = await updatePeerFavorites([id], true);
+          showToast(translate(changed == null ? 'Failed' : 'Successful'));
         }();
       },
       padding: menuPadding,
@@ -1025,9 +1024,12 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(id)) {
-            await bind.mainStoreFav(favs: favs);
+          final changed = await updatePeerFavorites([id], false);
+          if (changed == null) {
+            showToast(translate('Failed'));
+            return;
+          }
+          if (changed) {
             await reloadFunc();
           }
           showToast(translate('Successful'));

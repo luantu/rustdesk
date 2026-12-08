@@ -26,6 +26,7 @@ use_samplerate = ["samplerate", "libsamplerate-sys"]
 use_rubato = ["rubato"]
 use_dasp = ["dasp"]
 flutter = ["flutter_rust_bridge"]
+macos-wan-benchmark = []
 default = ["use_dasp"]
 hwcodec = ["scrap/hwcodec"]
 vram = ["scrap/vram"]
@@ -158,6 +159,7 @@ shared_memory = "0.12"
 tauri-winrt-notification = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+webrtc = "0.13.0"
 objc = "0.2"
 cocoa = "0.24"
 dispatch = "0.2"

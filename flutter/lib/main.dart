@@ -64,6 +64,9 @@ Future<void> main(List<String> args) async {
     switch (kWindowType) {
       case WindowType.RemoteDesktop:
         desktopType = DesktopType.remote;
+        if (isMacOS) {
+          await kMacOSPermChannel.invokeMethod<void>('configureRemoteFullscreen');
+        }
         runMultiWindow(
           argument,
           kAppTypeDesktopRemote,
@@ -158,9 +161,12 @@ void runMainApp(bool startService) async {
     // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
+    final startInMenuBar = isMacOS &&
+        kBootArgs.isEmpty &&
+        Platform.environment['RUSTDESK_MENU_BAR_STARTUP'] == '1';
     if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
       windowManager.hide();
-    } else {
+    } else if (!startInMenuBar) {
       windowManager.show();
       windowManager.focus();
       // Move registration of active main window here to prevent from async visible check.

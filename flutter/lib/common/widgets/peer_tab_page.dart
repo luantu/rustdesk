@@ -402,11 +402,12 @@ class _PeerTabPageState extends State<PeerTabPage>
                 bind.mainLoadRecentPeers();
                 break;
               case 1:
-                final favs = (await bind.mainGetFav()).toList();
-                peers.map((p) {
-                  favs.remove(p.id);
-                }).toList();
-                await bind.mainStoreFav(favs: favs);
+                final changed =
+                    await updatePeerFavorites(peers.map((p) => p.id), false);
+                if (changed == null) {
+                  showToast(translate('Failed'));
+                  return;
+                }
                 bind.mainLoadFavPeers();
                 break;
               case 2:
@@ -440,13 +441,11 @@ class _PeerTabPageState extends State<PeerTabPage>
         toolTip: translate('Add to Favorites'),
         onTap: () async {
           final peers = model.selectedPeers;
-          final favs = (await bind.mainGetFav()).toList();
-          for (var p in peers) {
-            if (!favs.contains(p.id)) {
-              favs.add(p.id);
-            }
+          final changed = await updatePeerFavorites(peers.map((p) => p.id), true);
+          if (changed == null) {
+            showToast(translate('Failed'));
+            return;
           }
-          await bind.mainStoreFav(favs: favs);
           model.setMultiSelectionMode(false);
           showToast(translate('Successful'));
         },

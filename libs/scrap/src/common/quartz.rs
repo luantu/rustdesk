@@ -1,11 +1,10 @@
 use crate::{quartz, Frame, Pixfmt};
+use std::io;
 use std::sync::{Arc, Mutex, TryLockError};
-use std::{io, mem};
 
 pub struct Capturer {
     inner: quartz::Capturer,
     frame: Arc<Mutex<Option<quartz::Frame>>>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
 }
 
 impl Capturer {
@@ -27,11 +26,7 @@ impl Capturer {
         )
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
 
-        Ok(Capturer {
-            inner,
-            frame,
-            saved_raw_data: Vec::new(),
-        })
+        Ok(Capturer { inner, frame })
     }
 
     pub fn width(&self) -> usize {
@@ -45,30 +40,17 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
-        match self.frame.try_lock() {
-            Ok(mut handle) => {
-                let mut frame = None;
-                mem::swap(&mut frame, &mut handle);
-
-                match frame {
-                    Some(mut frame) => {
-                        crate::would_block_if_equal(&mut self.saved_raw_data, frame.inner())?;
-                        frame.surface_to_bgra(self.height());
-                        Ok(Frame::PixelBuffer(PixelBuffer {
-                            source: PixelSource::Screen(frame),
-                            width: self.width(),
-                            height: self.height(),
-                        }))
-                    }
-
-                    None => Err(io::ErrorKind::WouldBlock.into()),
-                }
-            }
-
-            Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
-
-            Err(TryLockError::Poisoned(..)) => Err(io::ErrorKind::Other.into()),
-        }
+        let frame = match self.frame.try_lock() {
+            Ok(mut latest) => latest.take(),
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(TryLockError::Poisoned(_)) => return Err(io::ErrorKind::Other.into()),
+        };
+        let frame = frame.ok_or(io::ErrorKind::WouldBlock)?;
+        Ok(Frame::PixelBuffer(PixelBuffer {
+            source: PixelSource::Screen(frame),
+            width: self.width(),
+            height: self.height(),
+        }))
     }
 }
 

@@ -5,6 +5,7 @@
 #include <Security/AuthorizationTags.h>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <Carbon/Carbon.h>
 #include <vector>
 #include <map>
 #include <set>
@@ -646,6 +647,17 @@ static void DisplayReconfigurationCallback(CGDirectDisplayID display, CGDisplayC
     }
 }
 
+extern "C" int32_t RustDeskMacPrivacyOwner();
+extern "C" void RustDeskMacStopPrivacySession(int32_t owner);
+
+static constexpr bool IsLocalPrivacyStop(int64_t keycode, int64_t repeat, CGEventFlags flags) {
+    constexpr CGEventFlags modifiers = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
+        kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+    constexpr CGEventFlags shortcut = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
+        kCGEventFlagMaskShift;
+    return keycode == kVK_Escape && repeat == 0 && (flags & modifiers) == shortcut;
+}
+
 CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy;
     (void)refcon;
@@ -675,6 +687,17 @@ CGEventRef MyEventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     }
     // Block local physical HID input.
     if (CGEventGetIntegerValueField(event, kCGEventSourceStateID) == kCGEventSourceStateHIDSystemState) {
+        if (type == kCGEventKeyDown && IsLocalPrivacyStop(
+                CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode),
+                CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat), CGEventGetFlags(event))) {
+            const int32_t owner = RustDeskMacPrivacyOwner();
+            if (owner != 0) {
+                // Teardown removes this event tap on the main run loop.
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    RustDeskMacStopPrivacySession(owner);
+                });
+            }
+        }
         return NULL;
     }
     return event;

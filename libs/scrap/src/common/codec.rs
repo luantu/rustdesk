@@ -635,6 +635,8 @@ impl Decoder {
         _texture: &mut ImageTexture,
         _pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        present_nv12: Option<&mut dyn FnMut(MacNv12Frame<'_>) -> bool>,
     ) -> ResultType<bool> {
         match frame {
             video_frame::Union::Vp8s(vp8s) => {
@@ -668,6 +670,12 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
+                    #[cfg(target_os = "macos")]
+                    if let Some(present) = present_nv12 {
+                        return Self::handle_mac_hwram_video_frame(
+                            decoder, h264s, rgb, &mut self.i420, _texture, _pixelbuffer, present,
+                        );
+                    }
                     return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
                 }
                 Err(anyhow!("don't support h264!"))
@@ -682,6 +690,12 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
+                    #[cfg(target_os = "macos")]
+                    if let Some(present) = present_nv12 {
+                        return Self::handle_mac_hwram_video_frame(
+                            decoder, h265s, rgb, &mut self.i420, _texture, _pixelbuffer, present,
+                        );
+                    }
                     return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
                 }
                 Err(anyhow!("don't support h265!"))
@@ -780,6 +794,34 @@ impl Decoder {
             }
         }
         return Ok(ret);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn handle_mac_hwram_video_frame(
+        decoder: &mut HwRamDecoder,
+        frames: &EncodedVideoFrames,
+        rgb: &mut ImageRgb,
+        i420: &mut Vec<u8>,
+        texture: &mut ImageTexture,
+        pixelbuffer: &mut bool,
+        present: &mut dyn FnMut(MacNv12Frame<'_>) -> bool,
+    ) -> ResultType<bool> {
+        decoder.with_latest_decoded(frames, |image| {
+            if let Some(frame) = image.mac_nv12() {
+                let (w, h) = (frame.width, frame.height);
+                if present(frame) {
+                    *texture = ImageTexture {
+                        texture: std::ptr::null_mut(),
+                        w,
+                        h,
+                    };
+                    *pixelbuffer = false;
+                    return Ok(true);
+                }
+            }
+            image.to_fmt(rgb, i420)?;
+            Ok(true)
+        })
     }
 
     #[cfg(feature = "vram")]

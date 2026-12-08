@@ -24,6 +24,8 @@ use hwcodec::{
         ffmpeg_linesize_offset_length, CodecInfo,
     },
 };
+#[cfg(target_os = "macos")]
+use std::convert::TryFrom;
 
 #[cfg(all(test, windows, feature = "vram"))]
 mod tests;
@@ -373,13 +375,80 @@ impl HwRamDecoder {
             Err(e) => Err(anyhow!(e)),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_latest_decoded(
+        &mut self,
+        packets: &EncodedVideoFrames,
+        consume: impl FnOnce(HwRamDecoderImage<'_>) -> ResultType<bool>,
+    ) -> ResultType<bool> {
+        let mut latest = None;
+        for packet in &packets.frames {
+            if let Some(frame) = self
+                .decoder
+                .decode(&packet.data)
+                .map_err(|e| anyhow!(e))?
+                .pop()
+            {
+                latest = Some(frame);
+            }
+        }
+        match latest.as_ref() {
+            Some(frame) => consume(HwRamDecoderImage { frame }),
+            None => Ok(false),
+        }
+    }
 }
 
 pub struct HwRamDecoderImage<'a> {
     frame: &'a DecodeFrame,
 }
 
+#[cfg(target_os = "macos")]
+pub struct MacNv12Frame<'a> {
+    pub y: &'a [u8],
+    pub uv: &'a [u8],
+    pub y_stride: usize,
+    pub uv_stride: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
 impl HwRamDecoderImage<'_> {
+    #[cfg(target_os = "macos")]
+    pub(super) fn mac_nv12(&self) -> Option<MacNv12Frame<'_>> {
+        let frame = self.frame;
+        let width = usize::try_from(frame.width).ok()?;
+        let height = usize::try_from(frame.height).ok()?;
+        if frame.pixfmt != AVPixelFormat::AV_PIX_FMT_NV12
+            || width == 0
+            || height == 0
+            || width % 2 != 0
+            || height % 2 != 0
+        {
+            return None;
+        }
+        let [y, uv] = frame.data.as_slice() else {
+            return None;
+        };
+        let [y_stride, uv_stride] = frame.linesize.as_slice() else {
+            return None;
+        };
+        let y_stride = usize::try_from(*y_stride).ok()?;
+        let uv_stride = usize::try_from(*uv_stride).ok()?;
+        if y_stride < width || uv_stride < width {
+            return None;
+        }
+        Some(MacNv12Frame {
+            y: y.get(..y_stride.checked_mul(height)?)?,
+            uv: uv.get(..uv_stride.checked_mul(height / 2)?)?,
+            y_stride,
+            uv_stride,
+            width,
+            height,
+        })
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn to_fmt(&self, rgb: &mut ImageRgb, i420: &mut Vec<u8>) -> ResultType<()> {
         let frame = self.frame;

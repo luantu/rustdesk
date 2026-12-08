@@ -74,6 +74,18 @@ class PlatformFFI {
 
   static void setByName(String name, [String value = '']) {}
 
+  static int setMacFavorites(List<String> ids, bool favorite) {
+    final encoded = jsonEncode(ids).toNativeUtf8();
+    try {
+      final setFavorites = DynamicLibrary.process().lookupFunction<
+          Int32 Function(Pointer<Utf8>, Bool),
+          int Function(Pointer<Utf8>, bool)>('rustdesk_set_macos_favorites');
+      return setFavorites(encoded, favorite);
+    } finally {
+      malloc.free(encoded);
+    }
+  }
+
   static Future<String> getVersion() async {
     PackageInfo packageInfo = await PackageInfo.fromPlatform();
     return packageInfo.version;

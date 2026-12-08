@@ -137,6 +137,7 @@ message PeerInfo {
   // NOTE: Only support one-level dictionaries (for peer to update), and the key is of type string.
   string platform_additions = 12;
   WindowsSessions windows_sessions = 13;
+  bool udp_video = 14;
 }
 
 message WindowsSession {  
@@ -829,6 +830,19 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message UdpVideoSignal {
+  enum Kind {
+    Offer = 0;
+    Answer = 1;
+    Ready = 2;
+    Start = 3;
+    Stop = 4;
+  }
+  Kind kind = 1;
+  string sdp = 2;
+  bool relay_only = 3;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -872,6 +886,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    UdpVideoSignal udp_video = 40;
   }
 }
 

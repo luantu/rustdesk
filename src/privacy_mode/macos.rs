@@ -1,11 +1,44 @@
 use super::{PrivacyMode, PrivacyModeState};
 use hbb_common::{anyhow::anyhow, ResultType};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 extern "C" {
     fn MacSetPrivacyMode(on: bool) -> bool;
 }
 
 pub const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_macos";
+static PRIVACY_OWNER: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) fn other_remote_owns_privacy(conn_id: i32) -> bool {
+    let owner = PRIVACY_OWNER.load(Ordering::Acquire);
+    owner != 0 && owner != conn_id
+}
+
+#[no_mangle]
+extern "C" fn RustDeskMacPrivacyOwner() -> i32 {
+    PRIVACY_OWNER.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+extern "C" fn RustDeskMacStopPrivacySession(owner: i32) {
+    use crate::server::{AuthConnType, AUTHED_CONNS};
+
+    if owner == 0 || PRIVACY_OWNER.load(Ordering::Acquire) != owner {
+        return;
+    }
+    let sender = AUTHED_CONNS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|conn| conn.conn_id == owner && conn.conn_type == AuthConnType::Remote)
+        .map(|conn| conn.sender.clone());
+    if sender.is_some_and(|sender| sender.send(crate::ipc::Data::LocalPrivacyStop).is_ok()) {
+        return;
+    }
+    if let Some(Err(error)) = super::turn_off_privacy(owner, None) {
+        hbb_common::log::error!("Failed to restore local control: {error}");
+    }
+}
 
 pub struct PrivacyModeImpl {
     impl_key: String,
@@ -35,6 +68,7 @@ impl PrivacyMode for PrivacyModeImpl {
             MacSetPrivacyMode(false);
         }
         self.conn_id = 0;
+        PRIVACY_OWNER.store(0, Ordering::Release);
     }
 
     fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
@@ -46,6 +80,7 @@ impl PrivacyMode for PrivacyModeImpl {
             return Err(anyhow!("Failed to turn on privacy mode"));
         }
         self.conn_id = conn_id;
+        PRIVACY_OWNER.store(conn_id, Ordering::Release);
         Ok(true)
     }
 
@@ -60,6 +95,7 @@ impl PrivacyMode for PrivacyModeImpl {
             return Err(anyhow!("Failed to turn off privacy mode"));
         }
         self.conn_id = 0;
+        PRIVACY_OWNER.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -69,6 +105,11 @@ impl PrivacyMode for PrivacyModeImpl {
 
     fn get_impl_key(&self) -> &str {
         &self.impl_key
+    }
+
+    fn transfer_owner(&mut self, conn_id: i32) {
+        self.conn_id = conn_id;
+        PRIVACY_OWNER.store(conn_id, Ordering::Release);
     }
 }
 
@@ -87,5 +128,24 @@ pub fn turn_off_before_lock(conn_id: i32) {
         if let Some(Err(e)) = super::turn_off_privacy(conn_id, None) {
             hbb_common::log::error!("Failed to turn off privacy mode before locking: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_connection_cannot_turn_off_privacy_after_takeover() {
+        let mut mode = std::mem::ManuallyDrop::new(PrivacyModeImpl {
+            impl_key: PRIVACY_MODE_IMPL.to_owned(),
+            conn_id: 7,
+        });
+        mode.transfer_owner(8);
+        let owner = PRIVACY_OWNER.swap(0, Ordering::AcqRel);
+
+        assert_eq!(owner, 8);
+        assert!(mode.check_off_conn_id(7).is_err());
+        assert!(mode.check_off_conn_id(8).is_ok());
     }
 }

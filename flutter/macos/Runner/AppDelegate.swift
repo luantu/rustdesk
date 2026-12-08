@@ -19,6 +19,18 @@ class AppDelegate: FlutterAppDelegate {
     
     override func applicationDidFinishLaunching(_ aNotification: Notification) {
         launched = true;
-        NSApplication.shared.activate(ignoringOtherApps: true);
+        if ProcessInfo.processInfo.environment["RUSTDESK_MENU_BAR_STARTUP"] != "1" {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        } else if NSApp.keyWindow == nil {
+            NSApp.setActivationPolicy(.accessory)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(restoreRegularActivation(_:)),
+                name: NSWindow.didBecomeKeyNotification, object: nil)
+        }
+    }
+
+    @objc private func restoreRegularActivation(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
     }
 }

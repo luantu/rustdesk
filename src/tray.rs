@@ -20,6 +20,14 @@ pub fn start_tray() {
     #[cfg(target_os = "linux")]
     crate::server::check_zombie();
 
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    if crate::platform::macos::menu_bar::enabled() {
+        match crate::platform::macos::menu_bar::run() {
+            Ok(()) => return,
+            Err(error) => log::warn!("Failed to start the menu bar panel: {error}"),
+        }
+    }
+
     allow_err!(make_tray());
 }
 

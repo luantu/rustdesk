@@ -106,6 +106,8 @@ pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
+#[cfg(any(target_os = "macos", test))]
+mod video_receive_queue;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -2691,6 +2693,8 @@ impl VideoHandler {
         vf: VideoFrame,
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        present_nv12: Option<&mut dyn FnMut(scrap::hwcodec::MacNv12Frame<'_>) -> bool>,
     ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
@@ -2704,6 +2708,8 @@ impl VideoHandler {
                     &mut self.texture,
                     pixelbuffer,
                     chroma,
+                    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                    present_nv12,
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
@@ -2990,6 +2996,10 @@ impl LoginConfigHandler {
             config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
                 || force_relay;
         self.policy_relay = self.peer_relay || Config::is_proxy();
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "macos-wan-benchmark"))]
+        if let Some(relay) = crate::platform::macos::wan_benchmark::relay(&self.id) {
+            self.policy_relay = relay || Config::is_proxy();
+        }
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
@@ -3615,6 +3625,12 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        #[cfg(all(target_os = "macos", feature = "flutter", feature = "macos-wan-benchmark"))]
+        if k == keys::OPTION_CODEC_PREFERENCE {
+            if let Some(codec) = crate::platform::macos::wan_benchmark::codec(&self.id) {
+                return codec.to_owned();
+            }
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -3979,6 +3995,8 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoQueue,
+    #[cfg(target_os = "macos")]
+    MacVideoReady,
     VideoFrame(Box<VideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
@@ -3993,7 +4011,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
-pub fn start_video_thread<F, T>(
+fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
@@ -4001,6 +4019,7 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    #[cfg(target_os = "macos")] mac_video_queue: Option<Arc<Mutex<video_receive_queue::VideoReceiveQueue>>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4018,13 +4037,60 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        #[cfg(target_os = "macos")]
+        let mut mac_video_pending = false;
         loop {
-            if let Ok(data) = video_receiver.recv() {
+            #[cfg(target_os = "macos")]
+            let received = if mac_video_pending {
+                match video_receiver.try_recv() {
+                    Ok(data) => Ok(data),
+                    Err(mpsc::TryRecvError::Empty) => Ok(MediaData::MacVideoReady),
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            } else {
+                video_receiver.recv()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let received = video_receiver.recv();
+            if let Ok(data) = received {
+                #[cfg(target_os = "macos")]
+                let data = if matches!(data, MediaData::MacVideoReady) {
+                    use video_receive_queue::NextFrame;
+                    let Some(queue) = mac_video_queue.as_ref() else {
+                        continue;
+                    };
+                    let recording = session.lc.read().unwrap().record_state;
+                    let next = queue.lock().unwrap().next(recording, std::time::Instant::now());
+                    mac_video_pending = false;
+                    match next {
+                        NextFrame::Frame(frame, more) => {
+                            mac_video_pending = more;
+                            if *discard_queue.read().unwrap() {
+                                continue;
+                            }
+                            MediaData::VideoFrame(Box::new(frame))
+                        }
+                        NextFrame::RequestKeyframe => {
+                            session.refresh_video(display as _);
+                            continue;
+                        }
+                        NextFrame::Wait => continue,
+                    }
+                } else {
+                    data
+                };
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
+                                #[cfg(target_os = "macos")]
+                                if mac_video_queue.is_none() {
+                                    *discard_queue.write().unwrap() = false;
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    *discard_queue.write().unwrap() = false;
+                                }
                                 *vf
                             }
                             MediaData::VideoQueue => {
@@ -4059,7 +4125,25 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                            let mut present_nv12 = |frame: scrap::hwcodec::MacNv12Frame<'_>| {
+                                session.ui_handler.present_mac_nv12(display, frame)
+                            };
+                            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                            let present_nv12: Option<
+                                &mut dyn FnMut(scrap::hwcodec::MacNv12Frame<'_>) -> bool,
+                            > = if session.ui_handler.can_present_mac_nv12() {
+                                Some(&mut present_nv12)
+                            } else {
+                                None
+                            };
+                            match handler.handle_frame(
+                                vf,
+                                &mut pixelbuffer,
+                                &mut tmp_chroma,
+                                #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                                present_nv12,
+                            ) {
                                 Ok(true) => {
                                     video_callback(
                                         display,
@@ -5357,11 +5441,11 @@ pub mod peer_online {
             let offlines = onlines.drain((onlines.len() / 2)..).collect();
             f(onlines, offlines)
         } else {
-            let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
-                Ok((onlines, offlines)) => {
+            match query_online_states_response(&ids).await {
+                Ok(Some((onlines, offlines))) => {
                     f(onlines, offlines);
                 }
+                Ok(None) => f(vec![], ids),
                 Err(e) => {
                     log::debug!("query onlines, {}", &e);
                 }
@@ -5384,14 +5468,13 @@ pub mod peer_online {
         connect_tcp(online_server, CONNECT_TIMEOUT).await
     }
 
-    async fn query_online_states_(
-        ids: &Vec<String>,
-        timeout: std::time::Duration,
-    ) -> ResultType<(Vec<String>, Vec<String>)> {
+    pub(crate) async fn query_online_states_response(
+        ids: &[String],
+    ) -> ResultType<Option<(Vec<String>, Vec<String>)>> {
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_request(OnlineRequest {
             id: Config::get_id(),
-            peers: ids.clone(),
+            peers: ids.to_vec(),
             ..Default::default()
         });
 
@@ -5399,7 +5482,7 @@ pub mod peer_online {
             Ok(s) => s,
             Err(e) => {
                 log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
+                return Ok(None);
             }
         };
         // TODO: Use long connections to avoid socket creation
@@ -5408,12 +5491,12 @@ pub mod peer_online {
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
             log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
+            return Ok(None);
         }
         // Retry for 2 times to get the online response
         for _ in 0..2 {
             if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout.as_millis() as _))
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(3_000))
                     .await
             {
                 match msg_in.union {
@@ -5439,7 +5522,7 @@ pub mod peer_online {
                                 offlines.push(ids[i].clone());
                             }
                         }
-                        return Ok((onlines, offlines));
+                        return Ok(Some((onlines, offlines)));
                     }
                     _ => {
                         // ignore

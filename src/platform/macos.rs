@@ -2,8 +2,15 @@
 // https://github.com/servo/core-foundation-rs
 // https://github.com/rust-windowing/winit
 
+#[cfg(feature = "flutter")]
+pub(crate) mod menu_bar;
+
+#[cfg(all(feature = "flutter", feature = "macos-wan-benchmark"))]
+pub(crate) mod wan_benchmark;
 mod update_temp;
 mod verified_dmg;
+#[cfg(feature = "flutter")]
+pub(crate) mod video_texture;
 
 #[cfg(test)]
 #[path = "macos/verified_dmg_tests.rs"]

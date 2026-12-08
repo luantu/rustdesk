@@ -1,61 +1,61 @@
-use std::{ops, ptr, slice};
+use std::{ops, ptr, ptr::NonNull, slice};
 
 use super::ffi::*;
 
 pub struct Frame {
     surface: IOSurfaceRef,
-    inner: &'static [u8],
-    bgra: Vec<u8>,
-    bgra_stride: usize,
+    data: NonNull<u8>,
+    len: usize,
+    stride: usize,
 }
 
 impl Frame {
-    pub unsafe fn new(surface: IOSurfaceRef) -> Frame {
+    pub unsafe fn new(
+        surface: IOSurfaceRef,
+        minimum_stride: usize,
+        height: usize,
+    ) -> Option<Frame> {
+        if surface.is_null() {
+            return None;
+        }
         CFRetain(surface);
         IOSurfaceIncrementUseCount(surface);
 
-        IOSurfaceLock(surface, SURFACE_LOCK_READ_ONLY, ptr::null_mut());
-
-        let inner = slice::from_raw_parts(
-            IOSurfaceGetBaseAddress(surface) as *const u8,
-            IOSurfaceGetAllocSize(surface),
-        );
-
-        Frame {
-            surface,
-            inner,
-            bgra: Vec::new(),
-            bgra_stride: 0,
+        if IOSurfaceLock(surface, SURFACE_LOCK_READ_ONLY, ptr::null_mut()) != 0 {
+            IOSurfaceDecrementUseCount(surface);
+            CFRelease(surface);
+            return None;
         }
-    }
-
-    #[inline]
-    pub fn inner(&self) -> &[u8] {
-        self.inner
+        let mut frame = Frame {
+            surface,
+            data: NonNull::dangling(),
+            len: 0,
+            stride: IOSurfaceGetBytesPerRowOfPlane(surface, 0),
+        };
+        frame.data = NonNull::new(IOSurfaceGetBaseAddressOfPlane(surface, 0).cast())?;
+        frame.len = frame.stride.checked_mul(height)?;
+        let base = NonNull::new(IOSurfaceGetBaseAddress(surface))?;
+        let offset = (frame.data.as_ptr() as usize).checked_sub(base.as_ptr() as usize)?;
+        if frame.stride < minimum_stride
+            || frame.len == 0
+            || frame.len > isize::MAX as usize
+            || offset.checked_add(frame.len)? > IOSurfaceGetAllocSize(surface)
+        {
+            return None;
+        }
+        Some(frame)
     }
 
     pub fn stride(&self) -> usize {
-        self.bgra_stride
-    }
-
-    pub fn surface_to_bgra<'a>(&'a mut self, h: usize) {
-        unsafe {
-            let plane0 = IOSurfaceGetBaseAddressOfPlane(self.surface, 0);
-            self.bgra_stride = IOSurfaceGetBytesPerRowOfPlane(self.surface, 0);
-            self.bgra.resize(self.bgra_stride * h, 0);
-            std::ptr::copy_nonoverlapping(
-                plane0 as _,
-                self.bgra.as_mut_ptr(),
-                self.bgra_stride * h,
-            );
-        }
+        self.stride
     }
 }
 
 impl ops::Deref for Frame {
     type Target = [u8];
     fn deref<'a>(&'a self) -> &'a [u8] {
-        &self.bgra
+        // The surface is retained and read-locked for this frame's lifetime.
+        unsafe { slice::from_raw_parts(self.data.as_ptr(), self.len) }
     }
 }
 

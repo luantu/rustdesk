@@ -60,6 +60,10 @@ use hbb_common::{
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
+#[cfg(target_os = "macos")]
+use super::video_receive_queue::{OnEnqueue, VideoReceiveQueue};
+#[cfg(target_os = "macos")]
+use crate::udp_video;
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
@@ -104,6 +108,8 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    #[cfg(target_os = "macos")]
+    udp_video: Option<udp_video::VideoChannel>,
 }
 
 #[derive(Default)]
@@ -158,6 +164,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(target_os = "macos")]
+            udp_video: None,
         }
     }
 
@@ -292,6 +300,34 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 loop {
                     tokio::select! {
+                        event = async {
+                            #[cfg(target_os = "macos")]
+                            if let Some(channel) = self.udp_video.as_mut() {
+                                return channel.events.recv().await;
+                            }
+                            std::future::pending().await
+                        } => {
+                            #[cfg(target_os = "macos")]
+                            match event {
+                                Some(udp_video::Event::Signal(signal)) => {
+                                    if peer.send(&udp_video::message(signal)).await.is_err() {
+                                        self.stop_udp_video(&mut peer, false).await;
+                                    }
+                                }
+                                Some(udp_video::Event::Frame(frame)) => {
+                                    self.data_count.fetch_add(frame.compute_size() as usize, Ordering::Relaxed);
+                                    if !self.handle_video_frame(frame, &mut peer).await {
+                                        break;
+                                    }
+                                }
+                                Some(udp_video::Event::RequestKeyframe(display)) => {
+                                    self.handler.refresh_video(display as i32);
+                                }
+                                None => self.stop_udp_video(&mut peer, true).await,
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _: () = event;
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -855,12 +891,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.discard_pending_video();
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.discard_pending_video();
                             }
                         }
                         _ => {}
@@ -1557,6 +1593,17 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn starts_with_key_frame(vf: &VideoFrame) -> bool {
+        use video_frame::Union::*;
+        match vf.union.as_ref() {
+            Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => {
+                f.frames.first().is_some_and(|frame| frame.key)
+            }
+            _ => false,
+        }
+    }
+
     // Currently, this function only considers decoding speed and queue length, not network delay.
     // The controlled end can consider auto fps as the maximum decoding fps.
     #[inline]
@@ -1576,7 +1623,16 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
+        let default_fps = 30;
+        #[cfg(target_os = "macos")]
+        let default_fps = if (direct || !crate::using_public_server())
+            && self.video_threads.values().any(|thread| thread.mac_video_queue.is_some())
+        {
+            60
+        } else {
+            default_fps
+        };
+        let mut custom_fps = custom_fps.unwrap_or(default_fps);
         if custom_fps < 5 || custom_fps > 120 {
             custom_fps = 30;
         }
@@ -1584,7 +1640,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let max_queue_len = self
             .video_threads
             .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
+            .map(|v| v.1.queued_frames())
             .max()
             .unwrap_or_default();
         let min_decode_fps = self
@@ -1609,10 +1665,10 @@ impl<T: InvokeUiSession> Remote<T> {
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
-            let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
+            let len = thread.queued_frames();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
             let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
+            let ctl = &mut thread.fps_control;
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
@@ -1659,6 +1715,10 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         // send refresh
         for (display, thread) in self.video_threads.iter_mut() {
+            #[cfg(target_os = "macos")]
+            if thread.mac_video_queue.is_some() {
+                continue;
+            }
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
             let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
@@ -1713,41 +1773,99 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
+    async fn handle_video_frame(&mut self, vf: VideoFrame, peer: &mut Stream) -> bool {
+        if !self.first_frame {
+            self.first_frame = true;
+            log::info!("Received first video frame");
+            self.handler.close_success();
+            self.handler.adapt_size();
+            self.send_toggle_virtual_display_msg(peer).await;
+            self.send_toggle_privacy_mode_msg(peer).await;
+        }
+        self.video_format = CodecFormat::from(&vf);
+
+        let display = vf.display as usize;
+        if !self.video_threads.contains_key(&display) {
+            self.new_video_thread(display);
+        }
+        let Some(thread) = self.video_threads.get_mut(&display) else {
+            return true;
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = thread.mac_video_queue.as_ref() {
+            let is_keyframe = Self::starts_with_key_frame(&vf);
+            let recording = self.handler.lc.read().unwrap().record_state;
+            let action = {
+                let mut queue = queue.lock().unwrap();
+                if is_keyframe {
+                    *thread.discard_queue.write().unwrap() = false;
+                }
+                queue.enqueue(vf, is_keyframe, recording, std::time::Instant::now())
+            };
+            match action {
+                OnEnqueue::Wake => {
+                    allow_err!(thread.video_sender.send(MediaData::MacVideoReady));
+                }
+                OnEnqueue::RequestKeyframe => self.handler.refresh_video(display as _),
+                OnEnqueue::Wait => {}
+            }
+            return true;
+        }
+        if Self::contains_key_frame(&vf) {
+            thread
+                .video_sender
+                .send(MediaData::VideoFrame(Box::new(vf)))
+                .ok();
+        } else {
+            let video_queue = thread.video_queue.read().unwrap();
+            if video_queue.force_push(vf).is_some() {
+                drop(video_queue);
+                self.handler.refresh_video(display as _);
+            } else {
+                thread.video_sender.send(MediaData::VideoQueue).ok();
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_udp_video(&mut self, peer: &mut Stream, notify: bool) {
+        if let Some(channel) = self.udp_video.take() {
+            if channel.active {
+                self.video_threads.values().for_each(VideoThread::discard_pending_video);
+            }
+            drop(channel);
+            if notify {
+                allow_err!(peer.send(&udp_video::message(udp_video::signal(udp_video_signal::Kind::Stop))).await);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn udp_video_signal(&mut self, signal: UdpVideoSignal, peer: &mut Stream) {
+        use udp_video_signal::Kind;
+        let Some(channel) = self.udp_video.as_mut() else { return; };
+        let kind = signal.kind.enum_value();
+        if kind == Ok(Kind::Stop) {
+            self.stop_udp_video(peer, false).await;
+        } else if channel.active || !matches!(kind, Ok(Kind::Answer | Kind::Start)) || !channel.signal(signal) {
+            self.stop_udp_video(peer, true).await;
+        } else if kind == Ok(Kind::Start) {
+            self.video_threads.values().for_each(VideoThread::discard_pending_video);
+            channel.active = true;
+            log::info!("Independent UDP video decoding enabled");
+        }
+    }
+
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
-                    if !self.first_frame {
-                        self.first_frame = true;
-                        log::info!("Received first video frame");
-                        self.handler.close_success();
-                        self.handler.adapt_size();
-                        self.send_toggle_virtual_display_msg(peer).await;
-                        self.send_toggle_privacy_mode_msg(peer).await;
-                    }
-                    self.video_format = CodecFormat::from(&vf);
-
-                    let display = vf.display as usize;
-                    if !self.video_threads.contains_key(&display) {
-                        self.new_video_thread(display);
-                    }
-                    let Some(thread) = self.video_threads.get_mut(&display) else {
+                    #[cfg(target_os = "macos")]
+                    if self.udp_video.as_ref().is_some_and(|channel| channel.active) {
                         return true;
-                    };
-                    if Self::contains_key_frame(&vf) {
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
                     }
+                    return self.handle_video_frame(vf, peer).await;
                 }
                 Some(message::Union::Hash(hash)) => {
                     if !self
@@ -1777,6 +1895,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
+                        #[cfg(target_os = "macos")]
+                        let start_udp_video = !self.is_connected
+                            && pi.udp_video
+                            && pi.platform == crate::common::PLATFORM_MACOS
+                            && self.handler.is_default()
+                            && peer.is_secured()
+                            && !config::Config::is_proxy();
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -1842,6 +1967,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(target_os = "macos")]
+                        if start_udp_video {
+                            self.udp_video = Some(udp_video::VideoChannel::viewer(self.handler.is_policy_relay()));
+                        }
                     }
                     _ => {}
                 },
@@ -2287,6 +2416,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(target_os = "macos")]
+                    Some(misc::Union::UdpVideo(signal)) => {
+                        self.udp_video_signal(signal, peer).await;
+                    }
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
@@ -2914,6 +3047,11 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
+        #[cfg(target_os = "macos")]
+        let mac_video_queue = (self.handler.is_default()
+            && self.peer_info.platform == crate::common::PLATFORM_MACOS
+            && matches!(self.video_format, CodecFormat::H264 | CodecFormat::H265))
+        .then(|| Arc::new(std::sync::Mutex::new(VideoReceiveQueue::default())));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -2921,6 +3059,8 @@ impl<T: InvokeUiSession> Remote<T> {
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            #[cfg(target_os = "macos")]
+            mac_video_queue: mac_video_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -2931,6 +3071,8 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            #[cfg(target_os = "macos")]
+            mac_video_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -2940,7 +3082,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     handler.on_rgba(display, data);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
-                    handler.on_texture(display, _texture);
+                    if !_texture.is_null() {
+                        handler.on_texture(display, _texture);
+                    }
                 }
             },
         );
@@ -3166,6 +3310,8 @@ struct FpsControl {
 
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    #[cfg(target_os = "macos")]
+    mac_video_queue: Option<Arc<std::sync::Mutex<VideoReceiveQueue>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
@@ -3173,10 +3319,31 @@ struct VideoThread {
     fps_control: FpsControl,
 }
 
+impl VideoThread {
+    fn queued_frames(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = &self.mac_video_queue {
+            return queue.lock().unwrap().len();
+        }
+        self.video_queue.read().unwrap().len()
+    }
+
+    fn discard_pending_video(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = &self.mac_video_queue {
+            let mut queue = queue.lock().unwrap();
+            queue.discard();
+            *self.discard_queue.write().unwrap() = true;
+            return;
+        }
+        *self.discard_queue.write().unwrap() = true;
+    }
+}
+
 impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        self.discard_pending_video();
     }
 }
 
@@ -3256,6 +3423,8 @@ mod tests {
             0,
             VideoThread {
                 video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                #[cfg(target_os = "macos")]
+                mac_video_queue: None,
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),

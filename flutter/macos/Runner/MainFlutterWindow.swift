@@ -35,7 +35,41 @@ class RelativeMouseState {
     private init() {}
 }
 
+private final class RemoteFullscreenDelegate: NSObject, NSWindowDelegate {
+    private weak var originalDelegate: NSWindowDelegate?
+
+    init(originalDelegate: NSWindowDelegate?) {
+        self.originalDelegate = originalDelegate
+    }
+
+    override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || originalDelegate?.responds(to: selector) == true
+    }
+
+    override func forwardingTarget(for selector: Selector!) -> Any? {
+        if originalDelegate?.responds(to: selector) == true {
+            return originalDelegate
+        }
+        return super.forwardingTarget(for: selector)
+    }
+
+    func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        let options = originalDelegate?.window?(
+            window, willUseFullScreenPresentationOptions: proposedOptions
+        ) ?? proposedOptions
+        return options.subtracting([.autoHideMenuBar, .autoHideDock, .autoHideToolbar])
+            .union([.hideMenuBar, .hideDock])
+    }
+}
+
 class MainFlutterWindow: NSWindow {
+    private static let remoteFullscreenDelegates = NSMapTable<NSWindow, RemoteFullscreenDelegate>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: .strongMemory
+    )
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
@@ -67,6 +101,8 @@ class MainFlutterWindow: NSWindow {
         setMethodHandler(registrar: registrar)
 
         RegisterGeneratedPlugins(registry: flutterViewController)
+        _ = RemoteVideoTexture.registerIfSupported(
+            with: flutterViewController.registrar(forPlugin: "RustDeskRemoteVideoTexture"))
 
         FlutterMultiWindowPlugin.setOnWindowCreatedCallback { controller in
             // Register the plugin which you want access from other isolate.
@@ -84,7 +120,10 @@ class MainFlutterWindow: NSWindow {
             UrlLauncherPlugin.register(with: controller.registrar(forPlugin: "UrlLauncherPlugin"))
             WakelockPlusMacosPlugin.register(with: controller.registrar(forPlugin: "WakelockPlusMacosPlugin"))
             WindowSizePlugin.register(with: controller.registrar(forPlugin: "WindowSizePlugin"))
-            TextureRgbaRendererPlugin.register(with: controller.registrar(forPlugin: "TextureRgbaRendererPlugin"))
+            if !RemoteVideoTexture.registerIfSupported(
+                with: controller.registrar(forPlugin: "RustDeskRemoteVideoTexture")) {
+                TextureRgbaRendererPlugin.register(with: controller.registrar(forPlugin: "TextureRgbaRendererPlugin"))
+            }
         }
 
         super.awakeFromNib()
@@ -297,6 +336,15 @@ class MainFlutterWindow: NSWindow {
                 case "disableNativeRelativeMouseMode":
                     self.disableNativeRelativeMouseMode()
                     result(true)
+
+                case "configureRemoteFullscreen":
+                    if let window = registrar.view?.window,
+                       !(window.delegate is RemoteFullscreenDelegate) {
+                        let delegate = RemoteFullscreenDelegate(originalDelegate: window.delegate)
+                        MainFlutterWindow.remoteFullscreenDelegates.setObject(delegate, forKey: window)
+                        window.delegate = delegate
+                    }
+                    result(nil)
 
                 case "getMacOSWorkAreaSize":
                     guard Thread.isMainThread,

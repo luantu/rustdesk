@@ -22,6 +22,8 @@ use crate::{
     },
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
+#[cfg(target_os = "macos")]
+use crate::udp_video;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
 use cidr_utils::cidr::IpCidr;
@@ -78,6 +80,10 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+#[cfg(any(target_os = "macos", test))]
+mod video_deadline;
+#[cfg(target_os = "macos")]
+mod video_tcp;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -397,6 +403,12 @@ pub struct Connection<'a> {
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
+    #[cfg(target_os = "macos")]
+    udp_video: Option<udp_video::Publisher>,
+    #[cfg(target_os = "macos")]
+    udp_video_attempted: bool,
+    #[cfg(target_os = "macos")]
+    restart_reliable_video: bool,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -644,6 +656,12 @@ impl Connection<'_> {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(target_os = "macos")]
+            udp_video: None,
+            #[cfg(target_os = "macos")]
+            udp_video_attempted: false,
+            #[cfg(target_os = "macos")]
+            restart_reliable_video: false,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -767,7 +785,12 @@ impl Connection<'_> {
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(
+            _rx_input,
+            tx_cloned,
+            #[cfg(target_os = "macos")]
+            id,
+        ));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -792,10 +815,61 @@ impl Connection<'_> {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        #[cfg(target_os = "macos")]
+        let mut video_deadline = video_deadline::VideoDeadline::default();
+        #[cfg(target_os = "macos")]
+        let mut tcp_video_flush_deadline = None;
         let mut manual_disconnect = false;
         loop {
+            #[cfg(target_os = "macos")]
+            if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+                conn.close_for_privacy_takeover().await;
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            if std::mem::take(&mut conn.restart_reliable_video) {
+                video_deadline.restart_reliable_video();
+            }
+            #[cfg(target_os = "macos")]
+            let can_send_video = tcp_video_flush_deadline.is_none();
+            #[cfg(not(target_os = "macos"))]
+            let can_send_video = true;
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+
+                event = async {
+                    #[cfg(target_os = "macos")]
+                    if let Some(publisher) = conn.udp_video.as_mut() {
+                        return publisher.channel.events.recv().await;
+                    }
+                    std::future::pending().await
+                }, if can_send_video => {
+                    #[cfg(target_os = "macos")]
+                    match event {
+                        Some(udp_video::Event::Signal(signal)) => {
+                            let starting = signal.kind.enum_value() == Ok(udp_video_signal::Kind::Start);
+                            if conn.stream.send(&udp_video::message(signal)).await.is_err() {
+                                conn.stop_udp_video(false).await;
+                            } else if starting {
+                                if let Some(publisher) = conn.udp_video.as_mut() {
+                                    publisher.channel.active = true;
+                                    if publisher.channel.signal(udp_video::signal(udp_video_signal::Kind::Start)) {
+                                        conn.refresh_video_display(None);
+                                    } else {
+                                        conn.stop_udp_video(true).await;
+                                    }
+                                }
+                            }
+                        }
+                        Some(udp_video::Event::RequestKeyframe(display)) => {
+                            conn.refresh_video_display(Some(display as usize));
+                        }
+                        Some(udp_video::Event::Frame(_)) => {}
+                        None => conn.stop_udp_video(true).await,
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _: () = event;
+                }
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
                 // told to go to make room, or past the grace for its authorization. Neither
@@ -1092,7 +1166,33 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = async {
+                    #[cfg(target_os = "macos")]
+                    {
+                        video_tcp::next_event(conn.stream, tcp_video_flush_deadline).await
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        conn.stream.next().await
+                    }
+                } => {
+                    #[cfg(target_os = "macos")]
+                    if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+                        conn.close_for_privacy_takeover().await;
+                        break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let res = match res {
+                        video_tcp::PeerEvent::Message(res) => res,
+                        video_tcp::PeerEvent::VideoSent => {
+                            tcp_video_flush_deadline = None;
+                            continue;
+                        }
+                        video_tcp::PeerEvent::VideoSendFailed(err) => {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                    };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1147,10 +1247,54 @@ impl Connection<'_> {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
+                Some((instant, value)) = rx_video.recv(), if can_send_video => {
+                    #[cfg(target_os = "macos")]
+                    if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+                        conn.close_for_privacy_takeover().await;
+                        break;
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            #[cfg(target_os = "macos")]
+                            if let Some(publisher) = conn.udp_video.as_mut().filter(|p| p.channel.active) {
+                                let display = vf.display as usize;
+                                video_service::notify_video_frame_fetched(display, id, Some(instant.into()));
+                                match publisher.submit(instant, value) {
+                                    udp_video::Submit::Queued | udp_video::Submit::Dropped => {}
+                                    udp_video::Submit::RequestKeyframe => conn.refresh_video_display(Some(display)),
+                                    udp_video::Submit::Closed => conn.stop_udp_video(true).await,
+                                }
+                                continue;
+                            }
+                            #[cfg(target_os = "macos")]
+                            let discard = if conn.video_source().is_monitor() {
+                                match video_deadline.deliver(vf, instant.elapsed()) {
+                                    video_deadline::Delivery::Send => false,
+                                    video_deadline::Delivery::Discard => true,
+                                    video_deadline::Delivery::Refresh => {
+                                        conn.refresh_video_display(Some(vf.display as usize));
+                                        true
+                                    }
+                                }
+                            } else {
+                                false
+                            };
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            #[cfg(target_os = "macos")]
+                            if discard {
+                                continue;
+                            }
+                            #[cfg(target_os = "macos")]
+                            if conn.authorized && conn.video_source().is_monitor() {
+                                if let Stream::Tcp(tcp) = &mut *conn.stream {
+                                    if let Err(err) = video_tcp::start_video(tcp, &value).await {
+                                        conn.on_close(&err.to_string(), false).await;
+                                        break;
+                                    }
+                                    tcp_video_flush_deadline = Some(Instant::now() + Duration::from_millis(SEND_TIMEOUT_VIDEO));
+                                    continue;
+                                }
+                            }
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
@@ -1158,7 +1302,7 @@ impl Connection<'_> {
                         break;
                     }
                 },
-                Some((instant, value)) = rx.recv() => {
+                Some((instant, value)) = rx.recv(), if can_send_video => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1221,6 +1365,30 @@ impl Connection<'_> {
                 },
                 Some(data) = rx_from_authed.recv() => {
                     match data {
+                        #[cfg(target_os = "macos")]
+                        ipc::Data::LocalPrivacyStop => {
+                            if privacy_mode::get_privacy_mode_conn_id() != Some(id) {
+                                continue;
+                            }
+                            conn.udp_video.take();
+                            manual_disconnect = true;
+                            if let Some(Err(error)) = privacy_mode::turn_off_privacy(id, None) {
+                                log::error!("Failed to restore local control: {error}");
+                            }
+                            let _ = timeout(150, conn.send_close_reason_no_retry("")).await;
+                            raii::AuthedConnID::check_remove_session(id, conn.session_key());
+                            conn.on_close("local privacy shortcut", false).await;
+                            break;
+                        }
+                        #[cfg(target_os = "macos")]
+                        ipc::Data::Close => {
+                            if privacy_mode::get_privacy_mode_conn_id() == Some(id) {
+                                continue;
+                            }
+                            conn.close_for_privacy_takeover().await;
+                            break;
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         ipc::Data::Close => {
                             conn.send_before_close(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
@@ -1343,7 +1511,11 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(
+        receiver: std_mpsc::Receiver<MessageInput>,
+        tx: Sender,
+        #[cfg(target_os = "macos")] id: i32,
+    ) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1354,6 +1526,8 @@ impl Connection<'_> {
         reset_input_ondisconn();
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+                #[cfg(target_os = "macos")]
+                Ok(_) if privacy_mode::macos::other_remote_owns_privacy(id) => continue,
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
@@ -1503,6 +1677,7 @@ impl Connection<'_> {
         self.send(msg_out).await;
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn check_privacy_mode_on(&mut self) -> bool {
         if privacy_mode::is_in_privacy_mode() {
             self.send_login_error_before_close("Someone turns on privacy mode, exit")
@@ -2090,6 +2265,10 @@ impl Connection<'_> {
         }
         #[cfg(target_os = "macos")]
         {
+            pi.udp_video = self.is_remote()
+                && self.stream.is_secured()
+                && !self.video_ack_required
+                && !Config::is_proxy();
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
@@ -2316,9 +2495,39 @@ impl Connection<'_> {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        let inherited_privacy = if sub_service && self.is_remote() {
+            let id = self.inner.id();
+            match privacy_mode::take_over_macos_privacy(
+                id,
+                self.privacy_mode && self.stream.is_secured(),
+            ) {
+                Ok(inherited) => {
+                    if inherited {
+                        privacy_mode::close_other_remote_connections_for_privacy(id);
+                    }
+                    inherited
+                }
+                Err(_) => {
+                    self.send_login_error_before_close("Someone turns on privacy mode, exit")
+                        .await;
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        #[cfg(target_os = "macos")]
+        if inherited_privacy && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
+            self.send(crate::common::make_privacy_mode_msg(
+                back_notification::PrivacyModeState::PrvOnSucceeded,
+                privacy_mode::macos::PRIVACY_MODE_IMPL.to_owned(),
+            ))
+            .await;
+        }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
@@ -2568,6 +2777,17 @@ impl Connection<'_> {
             Ok(()) => self.sent_final_message = true,
             Err(err) => log::debug!("Failed to send the last message before closing: {err}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn close_for_privacy_takeover(&mut self) {
+        self.udp_video.take();
+        let msg = crate::common::make_privacy_mode_msg(
+            back_notification::PrivacyModeState::PrvOnByOther,
+            String::new(),
+        );
+        let _ = timeout(150, self.send_before_close(msg)).await;
+        self.on_close("privacy mode", false).await;
     }
 
     #[inline]
@@ -3030,6 +3250,47 @@ impl Connection<'_> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn stop_udp_video(&mut self, notify: bool) {
+        if let Some(publisher) = self.udp_video.take() {
+            if publisher.channel.active {
+                self.restart_reliable_video = true;
+                self.refresh_video_display(None);
+            }
+            drop(publisher);
+            if notify {
+                allow_err!(self.stream.send(&udp_video::message(udp_video::signal(udp_video_signal::Kind::Stop))).await);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn handle_udp_video_signal(&mut self, mut signal: UdpVideoSignal) {
+        use udp_video_signal::Kind;
+        if !self.authorized || !self.is_remote() || self.video_ack_required || !self.stream.is_secured() || Config::is_proxy() {
+            return;
+        }
+        match signal.kind.enum_value() {
+            Ok(Kind::Offer) if !self.udp_video_attempted => {
+                self.udp_video_attempted = true;
+                if signal.sdp.len() > 64 * 1024 {
+                    return;
+                }
+                signal.relay_only |= config::option2bool("force-always-relay", &Config::get_option("force-always-relay"));
+                self.udp_video = Some(udp_video::Publisher::new(signal));
+            }
+            Ok(Kind::Ready) => {
+                if let Some(publisher) = self.udp_video.as_ref() {
+                    if publisher.channel.active || !publisher.channel.signal(signal) {
+                        self.stop_udp_video(true).await;
+                    }
+                }
+            }
+            Ok(Kind::Stop) => self.stop_udp_video(false).await,
+            _ => {}
+        }
+    }
+
     async fn on_message(&mut self, msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
@@ -3119,6 +3380,7 @@ impl Connection<'_> {
                     self.port_forward_address = addr;
                 }
                 _ => {
+                    #[cfg(not(target_os = "macos"))]
                     if !self.check_privacy_mode_on().await {
                         return false;
                     }
@@ -4101,6 +4363,10 @@ impl Connection<'_> {
                             self.refresh_video_display(Some(display as usize));
                             self.update_auto_disconnect_timer();
                         }
+                    }
+                    #[cfg(target_os = "macos")]
+                    Some(misc::Union::UdpVideo(signal)) => {
+                        self.handle_udp_video_signal(signal).await;
                     }
                     Some(misc::Union::VideoReceived(_)) => {
                         video_service::notify_video_frame_fetched_by_conn_id(
@@ -5559,6 +5825,8 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        #[cfg(target_os = "macos")]
+        let lock = lock && !privacy_mode::macos::other_remote_owns_privacy(self.inner.id());
         if lock
             && self.lock_after_session_end
             && self.keyboard

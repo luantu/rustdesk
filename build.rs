@@ -25,6 +25,11 @@ fn build_mac() {
     }
     b.flag("-std=c++17").file(file).compile("macos");
     println!("cargo:rerun-if-changed={}", file);
+    if cfg!(feature = "flutter") {
+        let file = "src/platform/macos/menu_bar.mm";
+        cc::Build::new().flag("-fobjc-arc").file(file).compile("macos_menu_bar");
+        println!("cargo:rerun-if-changed={}", file);
+    }
 }
 
 #[cfg(all(windows, feature = "inline"))]

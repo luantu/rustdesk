@@ -2470,6 +2470,9 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {
       id = uri.path.substring(1);
+    } else if (isMacOS && uri.authority == 'connect' && uri.path == '/') {
+      // The menu bar sends the full target as one value (including /r or a server key).
+      id = uri.queryParameters['target-id'];
     }
   } else if (uri.authority.length > 2 &&
       (uri.path.length <= 1 ||

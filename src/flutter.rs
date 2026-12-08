@@ -505,6 +505,15 @@ impl VideoRenderer {
                 return false;
             }
         }
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::video_texture::is_token(info.texture_rgba_ptr) {
+            if !crate::platform::macos::video_texture::submit_bgra(info.texture_rgba_ptr, rgba) {
+                return false;
+            }
+            let changed = info.notify_render_type != Some(RenderType::PixelBuffer);
+            info.notify_render_type = Some(RenderType::PixelBuffer);
+            return changed;
+        }
         if let Some(func) = &self.on_rgba_func {
             unsafe {
                 func(
@@ -523,6 +532,37 @@ impl VideoRenderer {
         } else {
             false
         }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn on_mac_nv12(
+        &self,
+        display: usize,
+        frame: &scrap::hwcodec::MacNv12Frame<'_>,
+    ) -> Result<Option<bool>, ()> {
+        let mut displays = self.map_display_sessions.write().unwrap();
+        let info = if self.is_support_multi_ui_session {
+            displays.get_mut(&display)
+        } else {
+            displays.values_mut().next()
+        };
+        let Some(info) = info else {
+            return Ok(None);
+        };
+        if info.texture_rgba_ptr == 0
+            || (info.size != (0, 0) && info.size != (frame.width, frame.height))
+        {
+            return Ok(None);
+        }
+        use crate::platform::macos::video_texture;
+        if !video_texture::is_token(info.texture_rgba_ptr)
+            || !video_texture::submit_nv12(info.texture_rgba_ptr, frame)
+        {
+            return Err(());
+        }
+        let changed = info.notify_render_type != Some(RenderType::PixelBuffer);
+        info.notify_render_type = Some(RenderType::PixelBuffer);
+        Ok(Some(changed))
     }
 
     #[cfg(feature = "vram")]
@@ -871,9 +911,37 @@ impl InvokeUiSession for FlutterHandler {
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
+        #[cfg(all(target_os = "macos", feature = "macos-wan-benchmark"))]
+        crate::platform::macos::wan_benchmark::observe(rgba);
         if !use_texture_render {
             self.on_rgba_soft_render(display, rgba);
         }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn can_present_mac_nv12(&self) -> bool {
+        self.use_texture_render.load(Ordering::Relaxed)
+            && crate::platform::macos::video_texture::available()
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn present_mac_nv12(&self, display: usize, frame: scrap::hwcodec::MacNv12Frame<'_>) -> bool {
+        let mut submitted = false;
+        for session in self.session_handlers.read().unwrap().values() {
+            match session.renderer.on_mac_nv12(display, &frame) {
+                Ok(Some(changed)) => {
+                    submitted = true;
+                    if changed {
+                        if let Some(stream) = &session.event_stream {
+                            stream.add(EventToUI::Texture(display, false));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return false,
+            }
+        }
+        submitted
     }
 
     #[inline]
@@ -1422,6 +1490,8 @@ pub fn session_start_(
     if let Some(session) = sessions::get_session_by_session_id(session_id) {
         let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
         if !is_connected && is_first_ui_session {
+            #[cfg(all(target_os = "macos", feature = "macos-wan-benchmark"))]
+            crate::platform::macos::wan_benchmark::attach(session.clone());
             log::info!(
                 "Session {} start, use texture render: {}",
                 id,

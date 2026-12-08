@@ -817,6 +817,21 @@ pub async fn start_ipc_url_server() {
                                 Some(..) => {}
                             }
                         }
+                        #[cfg(feature = "flutter")]
+                        Data::MenuBarFavorite(ids, favorite, None) => {
+                            if crate::ipc::authorize_menu_bar_favorite(&conn) {
+                                let result = crate::platform::macos::menu_bar::update_favorites(
+                                    &ids,
+                                    favorite,
+                                );
+                                allow_err!(conn
+                                    .send(&Data::MenuBarFavorite(ids, favorite, Some(result)))
+                                    .await);
+                                if result == 1 {
+                                    crate::flutter_ffi::main_load_fav_peers();
+                                }
+                            }
+                        }
                         _ => {
                             log::warn!("An unexpected data was sent to the ipc url server.")
                         }
