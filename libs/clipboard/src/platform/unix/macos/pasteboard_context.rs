@@ -11,7 +11,9 @@ use crate::{
 };
 use hbb_common::{allow_err, bail, log, ResultType};
 use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
+};
 use objc2_foundation::{NSArray, NSString};
 use std::{
     io,
@@ -438,27 +440,64 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
 }
 
 /// The caller must hold [`super::lock_pasteboard`].
-pub fn has_rustdesk_file_url_owner() -> bool {
+pub fn general_pasteboard_file_url_state() -> (bool, bool) {
     autoreleasepool(|_| unsafe {
         let Some(pasteboard): Option<Id<NSPasteboard>> =
             msg_send_id![NSPasteboard::class(), generalPasteboard]
         else {
-            return false;
+            return (false, false);
         };
-        let Some(items) = pasteboard.pasteboardItems() else {
-            return false;
-        };
-        items.iter().any(|item| {
-            item.types()
-                .iter()
-                .any(|ty| ty.to_string() == RUSTDESK_FILE_URL_OWNER_TYPE)
-        })
+        file_url_state(&pasteboard)
     })
+}
+
+fn file_url_state(pasteboard: &NSPasteboard) -> (bool, bool) {
+    unsafe {
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return (false, false);
+        };
+        let owner_type = NSString::from_str(RUSTDESK_FILE_URL_OWNER_TYPE);
+        let svg_type = NSString::from_str("public.svg-image");
+        let (mut rustdesk_owned, mut has_image) = (false, false);
+        for item in items.iter() {
+            for format in item.types().iter() {
+                rustdesk_owned |= *format == *owner_type;
+                has_image |= *format == *NSPasteboardTypePNG
+                    || *format == *NSPasteboardTypeTIFF
+                    || *format == *svg_type;
+            }
+        }
+        (rustdesk_owned, has_image)
+    }
+}
+
+/// The caller must hold [`super::lock_pasteboard`].
+pub fn has_rustdesk_file_url_owner() -> bool {
+    general_pasteboard_file_url_state().0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_an_image_and_a_file_url_in_the_same_copy() {
+        autoreleasepool(|_| unsafe {
+            let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+            let item = objc2_app_kit::NSPasteboardItem::new();
+            assert!(item.setString_forType(
+                &NSString::from_str("file:///tmp/screenshot.png"),
+                NSPasteboardTypeFileURL,
+            ));
+            assert!(item.setData_forType(
+                &objc2_foundation::NSData::with_bytes(&[]),
+                NSPasteboardTypePNG,
+            ));
+            assert!(pasteboard.writeObjects(&Id::cast(NSArray::from_vec(vec![item]))));
+            assert_eq!(file_url_state(&pasteboard), (false, true));
+            pasteboard.clearContents();
+        });
+    }
 
     #[test]
     fn ownership_check_skips_lazy_provider_until_external_read() {

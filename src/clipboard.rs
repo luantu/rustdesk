@@ -433,13 +433,28 @@ impl ClipboardContext {
     ) -> ResultType<Vec<ClipboardData>> {
         let _lock = arboard_lock();
         #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
-        {
-            if formats.iter().any(|f| matches!(f, ClipboardFormat::FileUrl))
-                && clipboard::platform::unix::macos::has_rustdesk_file_url_owner()
-            {
-                return Ok(vec![]);
+        let formats_without_file_urls;
+        #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+        let formats = if formats.iter().any(|format| matches!(format, ClipboardFormat::FileUrl)) {
+            let (rustdesk_owned, has_image) =
+                clipboard::platform::unix::macos::pasteboard_context::general_pasteboard_file_url_state();
+            if rustdesk_owned {
+                return Ok(Vec::new());
             }
-        }
+            if has_image {
+                // Screenshot apps can offer an image and a temporary file for the same copy.
+                formats_without_file_urls = formats
+                    .iter()
+                    .filter(|format| !matches!(format, ClipboardFormat::FileUrl))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &formats_without_file_urls
+            } else {
+                formats
+            }
+        } else {
+            formats
+        };
         let data = self.get_formats(formats)?;
         if data.is_empty() {
             return Ok(data);
