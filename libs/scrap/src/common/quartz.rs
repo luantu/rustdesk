@@ -1,15 +1,18 @@
 use crate::{quartz, Frame, Pixfmt};
 use std::io;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
 
 pub struct Capturer {
     inner: quartz::Capturer,
-    frame: Arc<Mutex<Option<quartz::Frame>>>,
+    frame: Arc<(Mutex<Option<quartz::Frame>>, Condvar)>,
 }
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
-        let frame = Arc::new(Mutex::new(None));
+        let frame = Arc::new((Mutex::new(None), Condvar::new()));
 
         let f = frame.clone();
         let inner = quartz::Capturer::new(
@@ -19,8 +22,11 @@ impl Capturer {
             quartz::PixelFormat::Argb8888,
             Default::default(),
             move |inner| {
-                if let Ok(mut f) = f.lock() {
-                    *f = Some(inner);
+                if let Ok(mut latest) = f.0.lock() {
+                    let previous = latest.replace(inner);
+                    drop(latest);
+                    f.1.notify_one();
+                    drop(previous);
                 }
             },
         )
@@ -39,18 +45,42 @@ impl Capturer {
 }
 
 impl crate::TraitCapturer for Capturer {
-    fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
-        let frame = match self.frame.try_lock() {
-            Ok(mut latest) => latest.take(),
-            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
-            Err(TryLockError::Poisoned(_)) => return Err(io::ErrorKind::Other.into()),
-        };
-        let frame = frame.ok_or(io::ErrorKind::WouldBlock)?;
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+        let frame = take_latest_frame(&self.frame, timeout)?;
         Ok(Frame::PixelBuffer(PixelBuffer {
             source: PixelSource::Screen(frame),
             width: self.width(),
             height: self.height(),
         }))
+    }
+}
+
+fn take_latest_frame<T>(frame: &(Mutex<Option<T>>, Condvar), timeout: Duration) -> io::Result<T> {
+    let (latest, ready) = frame;
+    let latest = latest.lock().map_err(|_| io::ErrorKind::Other)?;
+    let (mut latest, _) = ready
+        .wait_timeout_while(latest, timeout, |slot| slot.is_none())
+        .map_err(|_| io::ErrorKind::Other)?;
+    latest.take().ok_or_else(|| io::ErrorKind::WouldBlock.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_a_new_frame_then_returns_would_block_on_idle() {
+        let slot = (Mutex::new(None), Condvar::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                *slot.0.lock().unwrap() = Some(42);
+                slot.1.notify_one();
+            });
+            assert_eq!(take_latest_frame(&slot, Duration::from_secs(1)).unwrap(), 42);
+        });
+        let idle = take_latest_frame(&slot, Duration::from_millis(1)).unwrap_err();
+        assert_eq!(idle.kind(), io::ErrorKind::WouldBlock);
     }
 }
 
