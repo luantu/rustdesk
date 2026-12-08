@@ -1089,7 +1089,7 @@ class ImagePaint extends StatefulWidget {
   final RxBool cursorOverImage;
   final RxBool keyboardEnabled;
   final RxBool remoteCursorMoved;
-  final RxBool showRemoteCursor;
+  final RxBool? showRemoteCursor;
   final Widget Function(Widget)? listenerBuilder;
 
   ImagePaint(
@@ -1100,7 +1100,7 @@ class ImagePaint extends StatefulWidget {
       required this.cursorOverImage,
       required this.keyboardEnabled,
       required this.remoteCursorMoved,
-      required this.showRemoteCursor,
+      this.showRemoteCursor,
       this.listenerBuilder})
       : super(key: key);
 
@@ -1148,9 +1148,10 @@ class _ImagePaintState extends State<ImagePaint> {
                           ? SystemMouseCursors.none
                           : keyboardEnabled.isTrue
                               ? (() {
+                                  final showRemoteCursor =
+                                      widget.showRemoteCursor?.isTrue ?? false;
                                   if (remoteCursorMoved.isTrue &&
-                                      (!isMacOS ||
-                                          widget.showRemoteCursor.isTrue)) {
+                                      (!isMacOS || showRemoteCursor)) {
                                     _lastRemoteCursorMoved = true;
                                     return SystemMouseCursors.none;
                                   } else {
