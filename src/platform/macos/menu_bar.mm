@@ -38,8 +38,15 @@ static NSTextField *Label(NSString *text, CGFloat size, NSFontWeight weight, NSC
     return label;
 }
 
+static BOOL SupportsSystemSymbols() {
+    // The Rust dylib link does not provide Clang's availability runtime on older Intel targets.
+    return [NSImage respondsToSelector:@selector(imageWithSystemSymbolName:accessibilityDescription:)];
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 static NSImage *Symbol(NSString *name, CGFloat size) {
-    if (@available(macOS 11, *)) {
+    if (SupportsSystemSymbols()) {
         NSImageSymbolConfiguration *style =
             [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular];
         return [[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
@@ -51,6 +58,7 @@ static NSImage *Symbol(NSString *name, CGFloat size) {
     if ([name isEqualToString:@"macwindow"]) return [NSImage imageNamed:NSImageNameActionTemplate];
     return [NSImage imageNamed:NSImageNameComputer];
 }
+#pragma clang diagnostic pop
 
 static void Place(NSView *parent, NSView *view, CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
     [parent addSubview:view];
@@ -302,7 +310,7 @@ static NSImageView *Icon(NSImage *image, NSColor *tint) {
     button.toolTip = action;
     [button setAccessibilityLabel:[NSString stringWithFormat:@"%@, %@", action, device[@"name"]]];
     NSColor *tint = button.favorite ? NSColor.systemYellowColor : NSColor.secondaryLabelColor;
-    if (@available(macOS 11, *)) {
+    if (SupportsSystemSymbols()) {
         button.title = @"";
         button.image = Symbol(button.favorite ? @"star.fill" : @"star", 13);
         button.imagePosition = NSImageOnly;
