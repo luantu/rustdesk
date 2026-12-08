@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - master
+      - codex/macos-menu-bar
     paths-ignore:
       - ".github/**"
       - "docs/**"
