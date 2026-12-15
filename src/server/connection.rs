@@ -808,7 +808,7 @@ impl Connection<'_> {
         std::thread::spawn(move || Self::handle_input(
             _rx_input,
             tx_cloned,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             id,
         ));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
@@ -841,8 +841,8 @@ impl Connection<'_> {
         let mut tcp_video_flush_deadline = None;
         let mut manual_disconnect = false;
         loop {
-            #[cfg(target_os = "macos")]
-            if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+            #[cfg(any(windows, target_os = "macos"))]
+            if conn.is_authed_remote_conn() && privacy_mode::other_remote_owns_privacy(id) {
                 conn.close_for_privacy_takeover().await;
                 break;
             }
@@ -1196,8 +1196,8 @@ impl Connection<'_> {
                         conn.stream.next().await
                     }
                 } => {
-                    #[cfg(target_os = "macos")]
-                    if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if conn.is_authed_remote_conn() && privacy_mode::other_remote_owns_privacy(id) {
                         conn.close_for_privacy_takeover().await;
                         break;
                     }
@@ -1268,8 +1268,8 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv(), if can_send_video => {
-                    #[cfg(target_os = "macos")]
-                    if conn.is_authed_remote_conn() && privacy_mode::macos::other_remote_owns_privacy(id) {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if conn.is_authed_remote_conn() && privacy_mode::other_remote_owns_privacy(id) {
                         conn.close_for_privacy_takeover().await;
                         break;
                     }
@@ -1417,7 +1417,7 @@ impl Connection<'_> {
                             conn.on_close("local privacy shortcut", false).await;
                             break;
                         }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(windows, target_os = "macos"))]
                         ipc::Data::Close => {
                             if privacy_mode::get_privacy_mode_conn_id() == Some(id) {
                                 continue;
@@ -1425,7 +1425,7 @@ impl Connection<'_> {
                             conn.close_for_privacy_takeover().await;
                             break;
                         }
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(any(windows, target_os = "macos")))]
                         ipc::Data::Close => {
                             conn.send_before_close(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
@@ -1551,7 +1551,7 @@ impl Connection<'_> {
     fn handle_input(
         receiver: std_mpsc::Receiver<MessageInput>,
         tx: Sender,
-        #[cfg(target_os = "macos")] id: i32,
+        #[cfg(any(windows, target_os = "macos"))] id: i32,
     ) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1563,8 +1563,8 @@ impl Connection<'_> {
         reset_input_ondisconn();
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
-                #[cfg(target_os = "macos")]
-                Ok(_) if privacy_mode::macos::other_remote_owns_privacy(id) => continue,
+                #[cfg(any(windows, target_os = "macos"))]
+                Ok(_) if privacy_mode::other_remote_owns_privacy(id) => continue,
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
@@ -1714,7 +1714,7 @@ impl Connection<'_> {
         self.send(msg_out).await;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     async fn check_privacy_mode_on(&mut self) -> bool {
         if privacy_mode::is_in_privacy_mode() {
             self.send_login_error_before_close("Someone turns on privacy mode, exit")
@@ -2532,12 +2532,14 @@ impl Connection<'_> {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let inherited_privacy = if sub_service && self.is_remote() {
             let id = self.inner.id();
-            match privacy_mode::take_over_macos_privacy(
+            match privacy_mode::take_over_privacy(
                 id,
-                self.privacy_mode && self.stream.is_secured(),
+                self.privacy_mode
+                    && self.stream.is_secured()
+                    && (!cfg!(windows) || self.peer_keyboard_enabled()),
             ) {
                 Ok(inherited) => {
                     if inherited {
@@ -2557,11 +2559,11 @@ impl Connection<'_> {
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if inherited_privacy && privacy_mode::get_privacy_mode_conn_id() == Some(self.inner.id()) {
             self.send(crate::common::make_privacy_mode_msg(
                 back_notification::PrivacyModeState::PrvOnSucceeded,
-                privacy_mode::macos::PRIVACY_MODE_IMPL.to_owned(),
+                privacy_mode::get_cur_impl_key().unwrap_or_default(),
             ))
             .await;
         }
@@ -2816,8 +2818,9 @@ impl Connection<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     async fn close_for_privacy_takeover(&mut self) {
+        #[cfg(target_os = "macos")]
         self.udp_video.take();
         let msg = crate::common::make_privacy_mode_msg(
             back_notification::PrivacyModeState::PrvOnByOther,
@@ -3417,7 +3420,7 @@ impl Connection<'_> {
                     self.port_forward_address = addr;
                 }
                 _ => {
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     if !self.check_privacy_mode_on().await {
                         return false;
                     }
@@ -5862,8 +5865,8 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
-        #[cfg(target_os = "macos")]
-        let lock = lock && !privacy_mode::macos::other_remote_owns_privacy(self.inner.id());
+        #[cfg(any(windows, target_os = "macos"))]
+        let lock = lock && !privacy_mode::other_remote_owns_privacy(self.inner.id());
         if lock
             && self.lock_after_session_end
             && self.keyboard

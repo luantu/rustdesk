@@ -63,7 +63,7 @@ pub trait PrivacyMode: Sync + Send {
 
     fn get_impl_key(&self) -> &str;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn transfer_owner(&mut self, conn_id: i32);
 
     #[cfg(windows)]
@@ -382,7 +382,16 @@ fn turn_on_privacy_sync(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn take_over_macos_privacy(conn_id: i32, permitted: bool) -> ResultType<bool> {
+pub(crate) use macos::other_remote_owns_privacy;
+
+#[cfg(windows)]
+pub(crate) fn other_remote_owns_privacy(conn_id: i32) -> bool {
+    matches!(get_privacy_mode_conn_id(), Some(owner)
+        if owner != INVALID_PRIVACY_MODE_CONN_ID && owner != conn_id)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn take_over_privacy(conn_id: i32, permitted: bool) -> ResultType<bool> {
     let mut lock = PRIVACY_MODE.lock().unwrap();
     let Some(mode) = lock
         .as_mut()
@@ -390,7 +399,12 @@ pub(crate) fn take_over_macos_privacy(conn_id: i32, permitted: bool) -> ResultTy
     else {
         return Ok(false);
     };
-    if !permitted {
+    transfer_privacy(mode.as_mut(), conn_id, permitted)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn transfer_privacy(mode: &mut dyn PrivacyMode, conn_id: i32, permitted: bool) -> ResultType<bool> {
+    if !permitted || conn_id == INVALID_PRIVACY_MODE_CONN_ID {
         bail!(OCCUPIED);
     }
     mode.transfer_owner(conn_id);
@@ -559,4 +573,25 @@ pub fn is_in_privacy_mode() -> bool {
         .as_ref()
         .map(|pm| pm.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
         .unwrap_or(false)
+}
+
+#[cfg(all(windows, test))]
+mod windows_takeover_tests {
+    use super::*;
+
+    #[test]
+    fn takeover_requires_permission_and_preserves_the_active_screen() {
+        let mut overlay = win_topmost_window::PrivacyModeImpl::new(PRIVACY_MODE_IMPL_WIN_MAG);
+        let mut display =
+            win_virtual_display::PrivacyModeImpl::new(PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY);
+        for mode in [&mut overlay as &mut dyn PrivacyMode, &mut display] {
+            mode.transfer_owner(7);
+            assert!(transfer_privacy(mode, 8, false).is_err());
+            assert_eq!(mode.pre_conn_id(), 7);
+            assert!(transfer_privacy(mode, 8, true).unwrap());
+            assert!(mode.check_off_conn_id(7).is_err());
+            assert!(mode.check_on_conn_id(8).unwrap());
+            mode.transfer_owner(INVALID_PRIVACY_MODE_CONN_ID);
+        }
+    }
 }

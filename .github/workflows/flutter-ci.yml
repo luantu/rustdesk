@@ -10,6 +10,7 @@ on:
     branches:
       - master
       - codex/macos-menu-bar
+      - codex/windows-privacy-takeover
     paths-ignore:
       - ".github/**"
       - "docs/**"
@@ -25,3 +26,4 @@ jobs:
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
+      windows-installer: ${{ github.ref == 'refs/heads/codex/windows-privacy-takeover' }}
