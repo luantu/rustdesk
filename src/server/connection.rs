@@ -79,6 +79,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 #[cfg(target_os = "linux")]
 mod linux_terminal;
+#[cfg(any(windows, test))]
+mod mac_shortcuts;
 mod trusted_devices;
 #[cfg(any(target_os = "macos", test))]
 mod video_deadline;
@@ -289,6 +291,8 @@ struct InputMouse {
 }
 
 enum MessageInput {
+    #[cfg(windows)]
+    MacKeyboard,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1554,6 +1558,8 @@ impl Connection<'_> {
         #[cfg(any(windows, target_os = "macos"))] id: i32,
     ) {
         let mut block_input_mode = false;
+        #[cfg(windows)]
+        let mut mac_keys: Option<mac_shortcuts::Keyboard> = None;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1566,7 +1572,13 @@ impl Connection<'_> {
                 #[cfg(any(windows, target_os = "macos"))]
                 Ok(_) if privacy_mode::other_remote_owns_privacy(id) => continue,
                 Ok(v) => match v {
+                    #[cfg(windows)]
+                    MessageInput::MacKeyboard => mac_keys = Some(Default::default()),
                     MessageInput::Mouse(mouse_input) => {
+                        #[cfg(windows)]
+                        if let Some(keys) = mac_keys.as_mut().filter(|_| mouse_input.simulate) {
+                            keys.mouse(&mouse_input.msg, handle_key);
+                        }
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1583,6 +1595,16 @@ impl Connection<'_> {
                             msg.down = true;
                         }
                         CLICK_TIME.store(get_time(), Ordering::SeqCst);
+                        #[cfg(windows)]
+                        if let Some(keys) = mac_keys.as_mut() {
+                            let option = || Config::get_option(keys::OPTION_MAC_COMMAND_SHORTCUTS);
+                            keys.forward(&msg, option, handle_key);
+                            if press {
+                                msg.down = false;
+                                keys.forward(&msg, option, handle_key);
+                            }
+                            continue;
+                        }
                         handle_key(&msg);
                         if press {
                             msg.down = false;
@@ -2603,6 +2625,10 @@ impl Connection<'_> {
             self.keyboard = false;
             self.send_permission(Permission::Keyboard, false).await;
         } else if sub_service {
+            #[cfg(windows)]
+            if self.lr.my_platform == hbb_common::whoami::Platform::MacOS.to_string() {
+                allow_err!(self.tx_input.send(MessageInput::MacKeyboard));
+            }
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
             }

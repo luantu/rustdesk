@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import 'windows_mac_shortcuts.dart';
 
 const double _kTabWidth = 200;
 const double _kTabHeight = 42;
@@ -424,6 +425,16 @@ class _GeneralState extends State<_General> {
         if (!isWeb) WaylandCard(),
         other(),
         if (!bind.isIncomingOnly()) keyboardShortcuts(),
+        if (isWindows && !isWeb && !bind.isOutgoingOnly() && !bind.isDisableSettings())
+          _Card(title: 'Mac → Windows', children: [
+            WindowsMacShortcuts(
+              value: bind.mainGetOptionSync(key: macCommandOption),
+              resetLabel: translate('Reset to defaults'),
+              onChanged: isOptionFixed(macCommandOption)
+                  ? null
+                  : (value) => bind.mainSetOption(key: macCommandOption, value: value),
+            ),
+          ]),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
