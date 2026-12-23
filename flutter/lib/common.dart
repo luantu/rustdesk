@@ -4109,7 +4109,7 @@ void earlyAssert() {
 }
 
 void checkUpdate() {
-  if (!isWeb) {
+  if (!isWeb && !isWindows) {
     if (!bind.isCustomClient()) {
       platformFFI.registerEventHandler(
           kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,

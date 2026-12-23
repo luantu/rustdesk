@@ -20,6 +20,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import '../../utils/multi_window_manager.dart';
+import 'windows_caption.dart';
 
 const double _kTabBarHeight = kDesktopRemoteTabBarHeight;
 const double _kIconSize = 18;
@@ -1288,6 +1289,29 @@ class ActionIcon extends StatefulWidget {
 class _ActionIconState extends State<ActionIcon> {
   final hover = false.obs;
 
+  static final _captions = <IconData, WindowsCaption>{
+    IconFont.menu: WindowsCaption.menu,
+    IconFont.min: WindowsCaption.minimize,
+    IconFont.max: WindowsCaption.maximize,
+    IconFont.restore: WindowsCaption.restore,
+    IconFont.close: WindowsCaption.close,
+    IconFont.add: WindowsCaption.add,
+  };
+
+  Widget _icon(Color? color) {
+    final caption = isWindows ? _captions[widget.icon] : null;
+    if (caption != null) {
+      return Center(
+        child: CustomPaint(
+          size: Size.square(widget.iconSize),
+          painter: WindowsCaptionPainter(
+              caption, color ?? IconTheme.of(context).color ?? Colors.black),
+        ),
+      );
+    }
+    return Icon(widget.icon, color: color, size: widget.iconSize);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Tooltip(
@@ -1304,20 +1328,10 @@ class _ActionIconState extends State<ActionIcon> {
           height: widget.boxSize,
           width: widget.boxSize,
           child: widget.onTap == null
-              ? Icon(
-                  widget.icon,
-                  color: Colors.grey,
-                  size: widget.iconSize,
-                )
-              : Obx(
-                  () => Icon(
-                    widget.icon,
-                    color: hover.value && widget.isClose
-                        ? Colors.white
-                        : MyTheme.tabbar(context).unSelectedIconColor,
-                    size: widget.iconSize,
-                  ),
-                ),
+              ? _icon(Colors.grey)
+              : Obx(() => _icon(hover.value && widget.isClose
+                  ? Colors.white
+                  : MyTheme.tabbar(context).unSelectedIconColor)),
         ),
       ),
     );
