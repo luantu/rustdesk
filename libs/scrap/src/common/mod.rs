@@ -138,6 +138,10 @@ pub trait TraitCapturer {
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
+    #[cfg(windows)]
+    fn dxgi_refresh_hz(&self) -> Option<u32> {
+        None
+    }
 
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice;

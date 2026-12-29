@@ -55,6 +55,7 @@ pub struct Capturer {
     display: Display,
     context: ComPtr<ID3D11DeviceContext>,
     duplication: ComPtr<IDXGIOutputDuplication>,
+    pub(crate) refresh_hz: Option<u32>,
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
     texture: ComPtr<ID3D11Texture2D>,
@@ -161,9 +162,14 @@ impl Capturer {
 
         res?;
 
+        let mut refresh_hz = None;
         if !duplication.is_null() {
             unsafe {
                 (*duplication).GetDesc(&mut desc);
+            }
+            let rate = desc.ModeDesc.RefreshRate;
+            if rate.Denominator != 0 && rate.Numerator != 0 {
+                refresh_hz = Some(rate.Numerator.div_ceil(rate.Denominator));
             }
         }
         let rotate = Self::create_rotations(device.0, context.0, &display);
@@ -172,6 +178,7 @@ impl Capturer {
             device,
             context,
             duplication: ComPtr(duplication),
+            refresh_hz,
             fastlane: desc.DesktopImageInSystemMemory == TRUE
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
             surface: ComPtr(ptr::null_mut()),

@@ -65,6 +65,10 @@ impl TraitCapturer for Capturer {
         self.inner.set_gdi()
     }
 
+    fn dxgi_refresh_hz(&self) -> Option<u32> {
+        self.inner.refresh_hz.filter(|_| !self.is_gdi())
+    }
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice {
         self.inner.device()

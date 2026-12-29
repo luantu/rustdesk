@@ -65,6 +65,8 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
+#[cfg(any(windows, test))]
+mod windows_pacing;
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -815,10 +817,16 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        #[cfg(windows)]
+        let mut acquired = None;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    #[cfg(windows)]
+                    {
+                        acquired = Some(Instant::now());
+                    }
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1009,9 +1017,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         let mut fetched_conn_ids = HashSet::new();
         let timeout_millis = 3_000u64;
         let wait_begin = Instant::now();
+        #[cfg(windows)]
+        let display_paced =
+            try_gdi == 0 && windows_pacing::display_paces_capture(spf, c.dxgi_refresh_hz());
         while wait_begin.elapsed().as_millis() < timeout_millis as _ {
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
+            }
+            #[cfg(windows)]
+            if display_paced && frame_controller.send_conn_ids.is_empty() {
+                break;
             }
             frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
             // break if all connections have received current frame
@@ -1024,6 +1039,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+        #[cfg(windows)]
+        if display_paced {
+            windows_pacing::report_overrun(now, acquired, wait_begin, spf);
+            continue;
+        }
         if elapsed < spf {
             std::thread::sleep(spf - elapsed);
         }
