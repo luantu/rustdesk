@@ -69,6 +69,11 @@ impl TraitCapturer for Capturer {
         self.inner.refresh_hz.filter(|_| !self.is_gdi())
     }
 
+    #[cfg(all(feature = "vram", target_arch = "x86_64"))]
+    fn qsv_frame(&mut self) -> Option<dxgi::qsv::DesktopFrame> {
+        self.inner.qsv_frame()
+    }
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice {
         self.inner.device()

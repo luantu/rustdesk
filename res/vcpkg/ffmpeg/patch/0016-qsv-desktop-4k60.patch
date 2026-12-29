@@ -1,0 +1,46 @@
+diff --git a/libavcodec/qsvenc.c b/libavcodec/qsvenc.c
+--- a/libavcodec/qsvenc.c
++++ b/libavcodec/qsvenc.c
+@@ -47,2 +47,16 @@
+ #define QSV_MAX_ENCODE_RETRIES 100
++#ifdef _WIN32
++/* The caller converts BGRA into a separate NV12 surface before submitting it
++ * to QSV. Return the desktop surface before waiting for the encoded packet. */
++typedef void (*DesktopFrameCallback)(void *);
++static __declspec(thread) DesktopFrameCallback input_submitted;
++static __declspec(thread) void *input_opaque;
++
++void ff_qsv_desktop_callback(DesktopFrameCallback notify, void *opaque);
++void ff_qsv_desktop_callback(DesktopFrameCallback notify, void *opaque)
++{
++    input_submitted = notify;
++    input_opaque = opaque;
++}
++#endif
+ #define QSV_SYNC_TIMEOUT_US 2000000
+@@ -817,2 +831,14 @@
+     q->param.mfx.TargetUsage        = avctx->compression_level;
++#ifdef _WIN32
++    /* The desktop VRAM encoder requests this profile only for low-latency
++     * 4K60 sessions. Leave explicit preset and power choices alone. */
++    if (avctx->codec_id == AV_CODEC_ID_H264 && avctx->pix_fmt == AV_PIX_FMT_QSV &&
++        avctx->width == 3840 && avctx->height == 2160 &&
++        avctx->framerate.num == 60 && avctx->framerate.den == 1 &&
++        (avctx->flags & AV_CODEC_FLAG_LOW_DELAY) && q->async_depth == 1 &&
++        q->low_power == -1 && q->param.mfx.TargetUsage == MFX_TARGETUSAGE_UNKNOWN) {
++        q->param.mfx.LowPower = MFX_CODINGOPTION_ON;
++        q->param.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
++    }
++#endif
+     q->param.mfx.GopPicSize         = FFMAX(0, avctx->gop_size);
+@@ -2694,2 +2720,10 @@
+     ret = encode_frame(avctx, q, frame);
++#ifdef _WIN32
++    if (frame && input_submitted) {
++        DesktopFrameCallback notify = input_submitted;
++        void *opaque = input_opaque;
++        ff_qsv_desktop_callback(NULL, NULL);
++        notify(opaque);
++    }
++#endif
+     if (ret < 0 && ret != AVERROR(EAGAIN))

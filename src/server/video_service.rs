@@ -713,6 +713,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    #[cfg(all(windows, feature = "vram", target_arch = "x86_64"))]
+    let mut qsv_60 = windows_pacing::Qsv60::new(c.as_mut(), &encoder_cfg, codec_format);
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -876,6 +878,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
+                    #[cfg(all(windows, feature = "vram", target_arch = "x86_64"))]
+                    let _submitted = qsv_60.on_frame(&mut encoder, spf);
                     let result = handle_one_frame(
                         display_idx,
                         &sp,

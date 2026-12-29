@@ -355,6 +355,16 @@ impl VideoQoS {
         }
     }
 
+    #[cfg(any(all(windows, feature = "vram", target_arch = "x86_64"), test))]
+    pub(super) fn allow_4k60(&self) -> bool {
+        self.fps() >= 60
+            && self.users.len() == 1
+            && self.latest_quality() == Quality::Best
+            && self.ratio == BR_BEST
+            // user_network_delay clamps all samples below 10 ms to 10.
+            && self.users.values().all(|u| u.delay.rtt_calculator.get_rtt() == Some(10))
+    }
+
     // Store bitrate for later use
     pub fn store_bitrate(&mut self, bitrate: u32) {
         self.bitrate_store = bitrate;
@@ -895,6 +905,25 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[test]
+    fn best_quality_needs_a_fast_single_viewer_before_using_4k60() {
+        for (fps, delay, quality, allowed) in [
+            (60, 1, ImageQuality::Best, true),
+            (30, 1, ImageQuality::Best, false),
+            (60, 80, ImageQuality::Best, false),
+            (60, 1, ImageQuality::Balanced, false),
+        ] {
+            let mut qos = smoke::session(fps, Quality::Balanced);
+            qos.user_image_quality(1, quality.value());
+            assert!(!qos.allow_4k60());
+            for _ in 0..6 {
+                qos.user_network_delay(1, delay);
+                qos.advance_ms(1000);
+            }
+            assert_eq!(qos.allow_4k60(), allowed);
+        }
     }
 
     #[test]
