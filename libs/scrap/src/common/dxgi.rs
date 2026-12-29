@@ -70,7 +70,7 @@ impl TraitCapturer for Capturer {
     }
 
     #[cfg(all(feature = "vram", target_arch = "x86_64"))]
-    fn qsv_frame(&mut self) -> Option<dxgi::qsv::DesktopFrame> {
+    fn qsv_frame(&mut self) -> Option<dxgi::qsv::DesktopFrame<'_>> {
         self.inner.qsv_frame()
     }
 

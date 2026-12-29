@@ -170,12 +170,6 @@ impl EncoderApi for VRamEncoder {
             self.ctx.d.height as _,
             ratio,
         );
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let bitrate = if self.ctx.d.framerate == 60 {
-            Self::qsv_60_bitrate(bitrate, ratio)
-        } else {
-            bitrate
-        };
         if bitrate > 0 {
             if self.encoder.set_bitrate((bitrate) as _).is_ok() {
                 self.bitrate = bitrate;
@@ -206,41 +200,6 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    fn qsv_60_bitrate(base: u32, ratio: f32) -> u32 {
-        use crate::codec::{BR_BALANCED, BR_BEST};
-        // Budget for twice as many frames and a faster preset. Fade out the
-        // extra bandwidth as congestion control lowers the quality ratio.
-        let fraction = ((ratio - BR_BALANCED) / (BR_BEST - BR_BALANCED)).clamp(0., 1.);
-        (base as f32 * (1. + 2. * fraction)) as u32
-    }
-
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    pub fn new_qsv_60(config: &VRamEncoderConfig) -> ResultType<Self> {
-        let format = config.feature.data_format;
-        let ratio = crate::codec::BR_BEST;
-        let base = Self::bitrate(format, config.width, config.height, ratio);
-        let bitrate = Self::qsv_60_bitrate(base, ratio);
-        let ctx = EncodeContext {
-            f: config.feature.clone(),
-            d: DynamicContext {
-                device: Some(config.device.device),
-                width: config.width as _,
-                height: config.height as _,
-                kbitrate: bitrate as _,
-                framerate: 60,
-                gop: MAX_GOP as _,
-            },
-        };
-        let encoder = Encoder::new(ctx.clone()).map_err(|_| anyhow!("QSV 60 fps unavailable"))?;
-        Ok(Self {
-            encoder,
-            format,
-            ctx,
-            bitrate,
-        })
-    }
-
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)

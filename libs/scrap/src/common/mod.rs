@@ -144,7 +144,7 @@ pub trait TraitCapturer {
     }
 
     #[cfg(all(windows, feature = "vram", target_arch = "x86_64"))]
-    fn qsv_frame(&mut self) -> Option<crate::dxgi::qsv::DesktopFrame> {
+    fn qsv_frame(&mut self) -> Option<crate::dxgi::qsv::DesktopFrame<'_>> {
         None
     }
 

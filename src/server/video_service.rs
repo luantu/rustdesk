@@ -821,7 +821,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         #[cfg(windows)]
         let mut acquired = None;
-        let res = match c.frame(spf) {
+        #[cfg(all(windows, feature = "vram", target_arch = "x86_64"))]
+        let captured = qsv_60.frame(c.as_mut(), &mut encoder, spf, ms);
+        #[cfg(not(all(windows, feature = "vram", target_arch = "x86_64")))]
+        let captured = c.frame(spf);
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -878,8 +882,6 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
-                    #[cfg(all(windows, feature = "vram", target_arch = "x86_64"))]
-                    let _submitted = qsv_60.on_frame(&mut encoder, spf);
                     let result = handle_one_frame(
                         display_idx,
                         &sp,

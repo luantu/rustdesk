@@ -8,9 +8,34 @@ fn build_windows() {
         println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
     }
     build.file(file).file(file2).compile("windows");
+    #[cfg(feature = "vram")]
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        build_desktop_qsv();
+    }
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);
+}
+
+#[cfg(all(windows, feature = "vram"))]
+fn build_desktop_qsv() {
+    use std::{env, path::PathBuf};
+    let file = "src/platform/windows/desktop_qsv.cc";
+    let root = env::var_os("VCPKG_INSTALLED_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("VCPKG_ROOT").map(|p| PathBuf::from(p).join("installed")));
+    let Some(root) = root else {
+        panic!("Building Windows VRAM capture requires VCPKG_ROOT or VCPKG_INSTALLED_ROOT");
+    };
+    let include = root.join("x64-windows-static/include");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(include.join("mfx"))
+        .include(include)
+        .file(file)
+        .compile("desktop_qsv");
+    println!("cargo:rerun-if-changed={file}");
 }
 
 #[cfg(target_os = "macos")]

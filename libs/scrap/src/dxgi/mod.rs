@@ -71,8 +71,6 @@ pub struct Capturer {
     adapter_desc1: DXGI_ADAPTER_DESC1,
     rotate: Rotate,
     frame_state: FrameState,
-    #[cfg(all(feature = "vram", target_arch = "x86_64"))]
-    qsv_frame: Option<qsv::DesktopFrame>,
     hdr: Option<hdr::HdrToSdr>,
 }
 
@@ -198,8 +196,6 @@ impl Capturer {
             adapter_desc1,
             rotate,
             frame_state: FrameState::Idle,
-            #[cfg(all(feature = "vram", target_arch = "x86_64"))]
-            qsv_frame: None,
             hdr: None,
         })
     }
@@ -758,15 +754,6 @@ impl Capturer {
                 }
             }
             if self.frame_state == FrameState::Acquired {
-                #[cfg(all(feature = "vram", target_arch = "x86_64"))]
-                if let Some(hr) = self
-                    .qsv_frame
-                    .as_ref()
-                    .and_then(qsv::DesktopFrame::take_result)
-                {
-                    self.frame_state = FrameState::Idle;
-                    return wrap_hresult(hr);
-                }
                 let result = wrap_hresult((*self.duplication.0).ReleaseFrame());
                 self.frame_state = FrameState::Idle;
                 if first_error.is_none() {
