@@ -84,7 +84,7 @@ mod mac_shortcuts;
 mod trusted_devices;
 #[cfg(any(target_os = "macos", test))]
 mod video_deadline;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod video_tcp;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -841,7 +841,7 @@ impl Connection<'_> {
 
         #[cfg(target_os = "macos")]
         let mut video_deadline = video_deadline::VideoDeadline::default();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut tcp_video_flush_deadline = None;
         let mut manual_disconnect = false;
         loop {
@@ -854,9 +854,9 @@ impl Connection<'_> {
             if std::mem::take(&mut conn.restart_reliable_video) {
                 video_deadline.restart_reliable_video();
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             let can_send_video = tcp_video_flush_deadline.is_none();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let can_send_video = true;
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -1191,11 +1191,11 @@ impl Connection<'_> {
                     }
                 },
                 res = async {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         video_tcp::next_event(conn.stream, tcp_video_flush_deadline).await
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     {
                         conn.stream.next().await
                     }
@@ -1205,7 +1205,7 @@ impl Connection<'_> {
                         conn.close_for_privacy_takeover().await;
                         break;
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(windows, target_os = "macos"))]
                     let res = match res {
                         video_tcp::PeerEvent::Message(res) => res,
                         video_tcp::PeerEvent::VideoSent => {
@@ -1308,7 +1308,7 @@ impl Connection<'_> {
                             if discard {
                                 continue;
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(windows, target_os = "macos"))]
                             if conn.authorized && conn.video_source().is_monitor() {
                                 if let Stream::Tcp(tcp) = &mut *conn.stream {
                                     if let Err(err) = video_tcp::start_video(tcp, &value).await {
